@@ -245,6 +245,61 @@ chunkserver disk usage to determine most fitting chunkserver. Heavy loaded
 chunkservers will be picked for operations less frequently. (default is 0,
 correct values are in range from 0 to 0.5)
 
+*ON_DEMAND_CHUNK_QUERY_TIMEOUT_MS*:: Maximum time in milliseconds to wait for
+on-demand chunk-location replies (default is 2000, minimum is 100). While chunk
+registration is incomplete, reads of unreadable chunks use the locations
+available when the query finishes or times out. Once all connected inventories
+finish registering, new requests use known locations without starting or joining
+discovery queries.
+
+*ON_DEMAND_CHUNK_QUERY_LIMIT*:: Maximum number of chunk ids being resolved by
+on-demand chunk-location queries at the same time. When the limit is reached,
+further operations are answered immediately with the currently known
+locations, as if this mechanism was disabled. The master logs once per
+saturation episode and counts these rejections in
+metadata_chunk_location_query_total. Setting it to 0 disables on-demand
+queries entirely (default is 10000)
++
+For memory safety, at most 100000 client operations may be deferred across
+all on-demand queries. When this fixed cap is reached, new operations receive
+currently known locations; the master logs once per saturation episode and
+counts the rejections in metadata_chunk_location_query_total.
+
+*CHUNK_REGISTRATION_BULK_SIZE*:: Number of chunks per bulk this master
+dictates to chunkservers registering through the master-driven (pull)
+protocol (default is 1000, range 1..100000). Together with
+*CHUNK_REGISTRATION_MAX_BULKS_IN_FLIGHT_PER_CS*, it bounds each chunkserver
+to at most 100000 chunks in flight.
+
+*CHUNK_REGISTRATION_MAX_BULKS_IN_FLIGHT_PER_CS*:: Maximum registration bulks
+in flight per chunkserver (default is 4, minimum is 1). Each bulk requires a
+credit from the master. The effective limit is capped so its product with
+CHUNK_REGISTRATION_BULK_SIZE never exceeds 100000 chunks; the master logs a
+warning when it clamps a configured value.
+
+*CHUNK_REGISTRATION_CHUNKS_PER_SECOND*:: Global chunk-registration ingest
+budget, in chunks per second, shared by all chunkservers registering through
+the pull protocol. Protects the master from a registration flood when many
+chunkservers reconnect at once (e.g. right after a failover). The default is a
+conservative starting point of 500000 chunks per second, not a throughput
+promise or a hardware-independent optimum. Setting it to 0 disables pacing.
+With that setting, the master logs a warning at startup and reload, and each
+unpaced registration is counted by the metadata_chunk_registration_total metric.
++
+The budget is shared across the cluster, not reserved per chunkserver.
+With a non-zero budget, both initial credits and credits replacing processed
+bulks consume that budget before they are granted. The per-chunkserver bulk
+limit caps work in flight; it does not bypass pacing.
++
+Only with pacing disabled are initial credits granted immediately. With the
+default bulk size of 1000 and limit of 4 bulks, each chunkserver can then send
+up to 4000 chunks immediately, or N x 4000 across N reconnecting chunkservers.
+The master grants a replacement credit after processing each bulk.
++
+Tune the budget after measuring registration throughput and client-operation
+latency in a representative environment. A low budget can substantially
+lengthen inventory registration after failover.
+
 *PRIORITIZE_DATA_PARTS*:: When set, master server will prioritize data parts in
 EC goals to land in the chunkservers with higher percentage of available space.
 Could cause parities landing always in the same chunkservers if the cluster is
@@ -258,6 +313,11 @@ events loop. Smaller values could reduce latency at the cost of CPU usage
 *ENABLE_PROMETHEUS (EXPERIMENTAL)*:: Whether to enable Prometheus support and
 metric collection. Note that this requires compiling with Prometheus support.
 Set to either 1 to enable, or 0 to disable (default is 0)
++
+During chunk registration, the exported metrics include pending query ids and
+deferred client operations, active pull registrations, and the current
+registration-budget utilisation ratio. Query timeout and limit rejections are
+counted by metadata_chunk_location_query_total.
 
 *PROMETHEUS_HOST (EXPERIMENTAL)*:: Host address where Prometheus metric data
 can be collected, must be in the format of HOST:PORT (default 0.0.0.0:9499)
