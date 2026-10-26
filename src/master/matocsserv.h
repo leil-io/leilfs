@@ -94,6 +94,9 @@ std::vector<ServerWithUsage> matocsserv_getservers_sorted();
 /*! \brief Check if chunkserver is killed. */
 bool matocsserv_is_killed(matocsserventry* eptr);
 
+/// New allocation may use capacity early; background replication needs a completed pull inventory.
+bool matocsserv_can_receive_replication(const matocsserventry *eptr);
+
 /*! \brief Mark a chunkserver connection for disconnection by the event loop. */
 void matocsserv_request_disconnect(matocsserventry *eptr);
 
@@ -191,10 +194,68 @@ csdbentry *matocsserv_get_csdb(matocsserventry* eptr);
 
 /// A connected chunkserver entry for unit tests, linked with @p entry both ways when one is
 /// given, so the chunk registry addresses it and sends to it as it does to a registered one.
+/// Listed connections also participate in client query fan-out and target cleanup.
+/// @param entry Database entry to link, or nullptr for tests that register through the handler.
+/// @param ip Chunkserver service address.
+/// @param port Chunkserver service port.
+/// @param version Advertised chunkserver version.
+/// @param listed Whether the master connection list owns the connection.
+/// @param timeoutMs Communication timeout used by query and refresh deadlines.
+/// @param registrationStarted Begin host registration without requiring an identity exchange.
 matocsserventry *matocsserv_test_connection(csdbentry *entry, uint32_t ip, uint16_t port,
-                                            uint32_t version);
+                                            uint32_t version, bool listed = false,
+                                            uint32_t timeoutMs = 0,
+                                            bool registrationStarted = false);
+/// Removes a listed or standalone fixture connection, clearing its database link if still current.
 void matocsserv_test_connection_free(matocsserventry *eptr);
 
 /// The number of packets of @p type queued for the chunkserver of a test connection, so a test
 /// can tell whether a command was sent.
 size_t matocsserv_test_queued_packets(matocsserventry *eptr, uint32_t type);
+
+/// Handles both query reply versions and delivers scan readiness to the backend.
+void matocsserv_got_querychunks(matocsserventry *eptr, const std::vector<uint8_t> &data);
+
+/// True if a connected inventory-sending peer has not completed registration.
+bool matocsserv_has_incomplete_chunk_registration();
+/// Whether this chunkserver has reported its whole inventory on the current connection.
+bool matocsserv_inventory_complete(const matocsserventry *eptr);
+
+// Socket-free fixture support; connection internals remain private to matocsserv.cc.
+namespace matocsserv_test {
+std::vector<std::vector<uint8_t>> take_output_packets(matocsserventry *server);
+}  // namespace matocsserv_test
+
+/// Coalesces location queries and broadcasts to all eligible chunkservers, even
+/// after registration: disk scans may still reveal unreported chunks.
+/// @param chunkId Chunk whose locations should be discovered.
+/// @return True to defer the client reply until matoclserv_chunk_locations_resolved()
+/// runs after all answers or timeout; false if no query can start.
+bool matocsserv_query_chunk_location(uint64_t chunkId);
+
+/// Maximum number of deferred client waits.
+uint32_t matocsserv_get_on_demand_chunk_query_waiter_limit();
+
+/// Maximum number of chunk records one pull-registration window may admit per
+/// chunkserver. This bounds the per-connection queue independently of the
+/// operator-selected bulk size and window.
+constexpr uint32_t kMaxChunkRegistrationInFlightChunks = 100000;
+
+/// Limits a requested pull-registration window so it never admits more than
+/// kMaxChunkRegistrationInFlightChunks records for the given bulk size.
+/// Exposed to pin the configuration safety limit in unit tests.
+uint32_t matocsserv_limit_chunk_registration_bulks_in_flight(uint32_t bulkSize, uint32_t requestedBulksInFlight);
+
+/// Groups chunk ids for SAU_MATOCS_QUERY_CHUNKS packets.
+///
+/// A chunkserver drops the connection on any packet above
+/// kMaxMasterToChunkserverPacketSize, and the number of chunks waiting on a
+/// location is bounded only by ON_DEMAND_CHUNK_QUERY_LIMIT, so the ids cannot
+/// all go out together. Each returned group is small enough that the packet
+/// built from it fits; every id appears exactly once, in the order given.
+///
+/// Exposed for testing: the volume needed to overflow a packet is a cluster's
+/// worth of clients blocking at the same instant, which a system test cannot
+/// reproduce.
+std::vector<std::vector<uint64_t>> matocsserv_split_chunk_query_ids(
+    const std::vector<uint64_t> &chunkIds);

@@ -64,6 +64,12 @@ void matoclserv_emit_changelog_sinks(uint64_t version, char *entry, std::size_t 
 /// destructor invariant.
 void matoclserv_publish_committed_changelog(const FilesystemOperationContext &context);
 
+/// Wakes client requests after all query replies or a timeout. Reads use known
+/// locations; deferred writes require conclusive discovery before replaying.
+/// @param chunkId The chunk whose query was resolved.
+/// @param complete All queried peers answered after scanning, without busy parts.
+void matoclserv_chunk_locations_resolved(uint64_t chunkId, bool complete);
+
 /// Initializes the network configuration and register the eventloop callbacks.
 /// @return 0 on success, negative value on error
 int matoclserv_network_init();
