@@ -93,15 +93,21 @@ SAUNAFS_DEFINE_PACKET_SERIALIZATION(cstoma, queryChunks, SAU_CSTOMA_QUERY_CHUNKS
                                     std::vector<ChunkWithVersionAndType>, foundChunks,
                                     std::vector<ChunkWithType>, busyChunks)
 
-// The same reply for a metadata server that asked for the identity, with the state of the
-// startup scan read before the parts were looked up: only with discoveryReady set, the scan
-// ended, does a queried id that is neither found nor busy say the part is not there.
+// Scan readiness is captured before looking up parts. Only with discoveryReady set
+// does an ID that is neither found nor busy provide evidence of absence.
+// Version 0 from older peers leaves readiness unknown.
 SAUNAFS_DEFINE_PACKET_VERSION(cstoma, queryChunks, kWithDiscoveryStatus, 1)
 SAUNAFS_DEFINE_PACKET_SERIALIZATION(cstoma, queryChunks, SAU_CSTOMA_QUERY_CHUNKS,
                                     kWithDiscoveryStatus, uint64_t, generation,
                                     std::vector<uint64_t>, queriedChunkIds,
                                     std::vector<ChunkWithVersionAndType>, foundChunks,
                                     std::vector<ChunkWithType>, busyChunks, uint8_t, discoveryReady)
+
+// Ends a master-driven (pull) chunk registration stream started by
+// SAU_MATOCS_REGISTER_CHUNKS_START; chunkCount is the number of chunks the
+// sweep reported, for logging/verification.
+SAUNAFS_DEFINE_PACKET_SERIALIZATION(cstoma, registerChunksEnd, SAU_CSTOMA_REGISTER_CHUNKS_END, 0,
+                                    uint64_t, chunkCount)
 
 SAUNAFS_DEFINE_PACKET_SERIALIZATION(
 		cstoma, registerSpace, SAU_CSTOMA_REGISTER_SPACE, 0,
