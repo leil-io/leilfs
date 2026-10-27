@@ -22,6 +22,7 @@
 
 #include "common/platform.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -188,8 +189,12 @@ matocsserventry *matocsserv_test_connection(csdbentry *entry, uint32_t ip, uint1
                                             uint32_t version);
 void matocsserv_test_connection_free(matocsserventry *eptr);
 
-/// Handles both query reply versions and delivers scan readiness to the backend.
-void matocsserv_got_querychunks(matocsserventry *eptr, const std::vector<uint8_t> &data);
+/// Handles query replies for discovery and disk-state refreshes.
+/// @param eptr Connection that returned the query reply.
+/// @param data Serialized reply payload, excluding the packet header.
+/// @param now Clock snapshot used to schedule retries of unresolved refresh parts.
+void matocsserv_got_querychunks(matocsserventry *eptr, const std::vector<uint8_t> &data,
+                                SteadyTimePoint now = SteadyClock::now());
 
 /// Coalesces location queries and broadcasts to all eligible chunkservers, even
 /// after registration: disk scans may still reveal unreported chunks.
@@ -197,6 +202,35 @@ void matocsserv_got_querychunks(matocsserventry *eptr, const std::vector<uint8_t
 /// @return True to defer the client reply until matoclserv_chunk_locations_resolved()
 /// runs after all answers or timeout; false if no query can start.
 bool matocsserv_query_chunk_location(uint64_t chunkId);
+
+/// Reconciles a stale report's conflicting disk flag without changing the known version.
+/// Queries only this connection; parts temporarily locked by workers are retried.
+void matocsserv_refresh_chunk_disk_state(matocsserventry *server, uint64_t chunkId,
+                                         ChunkPartType partType);
+
+/// Maximum peer visits, pending-key visits and part checks combined per invocation.
+constexpr std::size_t kDiskStateRefreshWorkLimit = 256;
+
+/// Maximum chunk IDs awaiting disk-state refresh replies per connection.
+constexpr std::size_t kDiskStateRefreshOutstandingLimit = 128;
+
+/// Pause new refresh queries when a connection has this many queued output packets.
+constexpr std::size_t kDiskStateRefreshOutputLimit = 8;
+
+/// Processes a bounded refresh slice and returns the number of work units consumed.
+std::size_t matocsserv_process_disk_state_refreshes(std::chrono::microseconds timeBudget,
+                                                    SteadyTimePoint now);
+
+// Socket-free fixture support; connection internals remain private to matocsserv.cc.
+namespace matocsserv_test {
+matocsserventry *create_connection(csdbentry &entry, uint32_t version);
+void destroy_connection(matocsserventry *server);
+std::vector<std::vector<uint8_t>> take_output_packets(matocsserventry *server);
+void rehash_disk_state_refreshes(matocsserventry *server);
+void fill_output_packets(matocsserventry *server);
+void expire_disk_state_refresh(matocsserventry *server, uint64_t chunkId, SteadyTimePoint now);
+std::size_t pending_disk_state_refreshes(const matocsserventry *server);
+}  // namespace matocsserv_test
 
 /*! \brief Maximum number of deferred client waits. */
 uint32_t matocsserv_get_on_demand_chunk_query_waiter_limit();
