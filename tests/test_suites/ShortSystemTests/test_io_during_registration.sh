@@ -52,7 +52,7 @@ echo "PHASE: chunkserver 1 restarted, registration window open" \
 
 # Read uncached files from chunkserver 1's range so the online server cannot
 # satisfy the probes with its own copies.
-total_files=$((2 * CHUNK_COUNT / CHUNKS_PER_FILE))
+total_files=$(((2 * CHUNK_COUNT + CHUNKS_PER_FILE - 1) / CHUNKS_PER_FILE))
 first_probe_file=$((CHUNK_COUNT / CHUNKS_PER_FILE))
 last_probe_file=$((total_files - 1))
 expected_head="5a5b58595e5f5c5d5253505156575455"
@@ -93,6 +93,25 @@ copies_at_least() {
 	[[ -n "$copies" && "$copies" -ge "$expected_remaining_copies" ]]
 }
 assert_eventually 'copies_at_least'
+
+# Check inventory before reads can rediscover missing locations. Lingering
+# deleted copies must not compensate for missing chunks of surviving files.
+wait_for_chunkserver_pull_registration 1
+for ((i = 0; i < total_files; ++i)); do
+	[[ ${i} -eq 1 ]] && continue
+	file="${info[mount0]}/$(printf 'mock_%07d' "${i}")"
+	expected_chunks=$((2 * CHUNK_COUNT - i * CHUNKS_PER_FILE))
+	if ((expected_chunks > CHUNKS_PER_FILE)); then
+		expected_chunks=${CHUNKS_PER_FILE}
+	fi
+
+	MESSAGE="every chunk of surviving seeded file $(basename "${file}") must be registered" \
+		assert_success check_file_chunk_inventory "${file}" "${expected_chunks}" 1
+done
+
+for i in 1 2; do
+	assert_success check_file_chunk_inventory "${info[mount0]}/during_registration_${i}" 1 1
+done
 
 # Verify data after registration converges.
 assert_equals "data 1" "$(cat "${info[mount0]}/during_registration_1")"

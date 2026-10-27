@@ -6,6 +6,7 @@ timeout_set '4 minutes'
 # Pace registration with one-record bulks to keep inventory incomplete.
 
 FILE_COUNT=${FILE_COUNT:-300}
+FILE_SIZE=${FILE_SIZE:-262144}
 REGISTRATION_CHUNKS_PER_SECOND=5
 PROBE_COUNT=5
 MAX_PROBE_SECONDS=10
@@ -21,8 +22,13 @@ CHUNKSERVERS=1 \
 
 # Write one file per chunk so the master knows every copy before the restart.
 for ((i = 0; i < FILE_COUNT; ++i)); do
-	echo "seed $i" > "${info[mount0]}/$(printf 'file_%05d' "$i")"
+	FILE_SIZE=${FILE_SIZE} file-generate "${info[mount0]}/$(printf 'file_%05d' "${i}")"
 done
+
+# Keep the untouched tail in the expected result as well as the overwritten block.
+expected_file="${TEMP_DIR}/expected-after-write"
+FILE_SIZE=${FILE_SIZE} file-generate "${expected_file}"
+dd if=/dev/zero of="${expected_file}" bs=4096 count=1 conv=notrunc status=none
 
 assert_eventually_equals "echo $FILE_COUNT" 'count_chunk_copies' '3 minutes'
 echo "PHASE: $FILE_COUNT chunks created and known to the master"
@@ -63,6 +69,8 @@ probe_start_ns=$(date +%s%N)
 for probe_idx in "${probe_indices[@]}"; do
 	MESSAGE="in-place write to not-yet-registered chunk of file_$(printf '%05d' "$probe_idx")" \
 		assert_success probe_write "$probe_idx"
+	MESSAGE="the written chunk must have its current copy registered" \
+		assert_equals 1 "$(count_registered_parts "${info[mount0]}/$(printf 'file_%05d' "${probe_idx}")")"
 done
 
 probe_ms=$(( ($(date +%s%N) - probe_start_ns) / 1000000 ))
@@ -74,6 +82,11 @@ echo "WRITE_PROBE_MS: $probe_ms for $PROBE_COUNT writes" \
 # Writes must finish before full registration.
 assert_less_than "$copies_at_probe" "$FILE_COUNT"
 assert_less_than "$probe_ms" "$((MAX_PROBE_SECONDS * 1000))"
+
+# Compare the whole file, including its length and untouched tail.
+for probe_idx in "${probe_indices[@]}"; do
+	assert_success cmp "${expected_file}" "${info[mount0]}/$(printf 'file_%05d' "${probe_idx}")"
+done
 
 # Verify eventual inventory convergence.
 assert_eventually_equals "echo $FILE_COUNT" 'count_chunk_copies' '3 minutes'
