@@ -73,6 +73,9 @@ bool chunk_get_lock_state(uint64_t chunkid, uint32_t &lockid, uint32_t &lockedto
 bool chunk_exists(uint64_t chunkid);
 
 #ifndef METARESTORE
+/// Discards the last lookup when registry connections change, so the next lookup checks parts.
+void chunk_invalidate_last_lookup();
+
 /// True when the chunk's copies changed since the last version operation completed, so the
 /// next write must bump the version first. False for an unknown chunk.
 bool chunk_needs_version_increase(uint64_t chunkid);
@@ -126,6 +129,18 @@ uint8_t chunk_set_next_chunkid(uint64_t nextChunkIdToBeSet);
 #ifdef METARESTORE
 void chunk_dump(void);
 #else
+struct ChunkPartState {
+	uint32_t chunkVersion{};  ///< Current chunk version in master metadata.
+	uint32_t partVersion{};   ///< Version recorded for this chunkserver's part.
+	bool valid{};             ///< Part is marked valid, including while busy.
+	bool busy{};              ///< Part has an outstanding chunk operation.
+	bool todel{};             ///< Part is on a disk marked for removal.
+};
+
+/// Reads a known part's version and flags; false if the chunk or part is absent.
+bool chunk_get_part_state(matocsserventry *server, uint64_t chunkId, ChunkPartType type,
+                          ChunkPartState &state);
+
 /// One stored part named by its chunkserver, the currency between a backend that keeps
 /// locations outside memory and the in-memory chunk table. The csdbentry outlives connections,
 /// so a location stays valid across a reconnect; its eptr says whether the server is live.
@@ -218,9 +233,8 @@ struct ChunkMutationPlan {
 	uint8_t goal = 0;
 	/// The new chunk length of a truncate.
 	uint32_t length = 0;
-	/// A part the operation addresses, by the chunkserver's registry id and address: a plan
-	/// applied after a KV commit outlives the connections it was made on, and a registry id can
-	/// be freed and reused meanwhile, so the address names the server and the id confirms it.
+	/// A planned destination bound to its server and connection. A deferred plan may outlive
+	/// that connection, even when the registry ID and address are unchanged.
 	struct Part {
 		/// The chunkserver's id in the chunkserver registry.
 		uint16_t csid = 0;
@@ -229,6 +243,8 @@ struct ChunkMutationPlan {
 		uint16_t port = 0;
 		/// The part type on that chunkserver.
 		ChunkPartType type;
+		/// Connection on which this destination was selected.
+		uint32_t connectionGeneration = 0;
 	};
 	/// The parts the operation addresses: a created chunk's, or the valid parts of the chunk the
 	/// request named.
@@ -354,6 +370,9 @@ size_t chunk_reclaim_unreferenced(size_t budget, const std::function<bool(uint64
 /// True when memory holds a valid part of @p chunkid on @p server at the chunk's version, so a
 /// backend can skip re-verifying a copy this process itself created after the server returned.
 bool chunk_server_holds_valid_part(uint64_t chunkid, matocsserventry *server);
+/// The same check for one specific part, including operation-owned BUSY copies.
+bool chunk_server_holds_valid_part(uint64_t chunkid, matocsserventry *server,
+                                   ChunkPartType partType);
 
 /// Ticks of chunk_jobs_main that one pass over the in-memory chunk table takes, derived from the
 /// hash size and the configured steps per tick; a backend paging its own records paces itself

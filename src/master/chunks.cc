@@ -133,13 +133,18 @@ struct ChunkPart {
 	ChunkPartType type; /*!< Part type. */
 	uint16_t csid : 13; /*!< Chunkserver id. */
 	uint16_t state : 3; /*!< Chunk part state. */
-	bool beingWritten = false;  /*!< Indicates if the chunk part is being written, i.e locked. */
+	uint32_t beingWritten : 1 = false;  ///< Part is being written, i.e. locked.
+	// Connection on which this part was learned; packed to keep the record at 12 bytes.
+	uint32_t connectionGeneration : csdbentry::kConnectionGenerationBits = 0;
 
 	ChunkPart() : version(0), type(), csid(0), state(INVALID) {}
 
 	ChunkPart(uint16_t part_csid, int part_state, uint32_t part_version,
 	          const ChunkPartType &part_type)
-	    : version(part_version), type(part_type), csid(part_csid), state(part_state) {}
+	    : version(part_version), type(part_type), csid(part_csid), state(part_state) {
+		const auto *server = csdb_find(part_csid);
+		if (server != nullptr) { connectionGeneration = server->connectionGeneration; }
+	}
 
 	bool is_busy() const {
 		return state == BUSY || state == TDBUSY;
@@ -217,6 +222,9 @@ struct ChunkPart {
 		return csdb_find(csid)->eptr;
 	}
 };
+
+// Connection tracking must not increase memory per stored part.
+static_assert(sizeof(ChunkPart) == 12);
 
 static void*                         gChunkLoopEventHandle = NULL;
 
@@ -941,7 +949,8 @@ void chunk_handle_disconnected_copies(Chunk *c) {
 	bool any_lost_copy_being_written = false;
 	auto it = std::remove_if(c->parts.begin(), c->parts.end(), [&](const ChunkPart &part) {
 		const auto *server = csdb_find(part.csid);
-		if (server == nullptr || server->eptr == nullptr) {
+		if (server == nullptr || server->eptr == nullptr ||
+		    part.connectionGeneration != server->connectionGeneration) {
 			if (part.is_being_written()) { any_lost_copy_being_written = true; }
 			if (gChunkOperations) { gChunkOperations->copyDropped(c->chunkid, part.csid); }
 			return true;
@@ -1021,6 +1030,12 @@ Chunk *chunk_find(uint64_t chunkid) {
 }
 
 #ifndef METARESTORE
+void chunk_invalidate_last_lookup() {
+	if (gChunksMetadata == nullptr) { return; }
+	gChunksMetadata->lastchunkid = 0;
+	gChunksMetadata->lastchunkptr = nullptr;
+}
+
 /// Forgets the cached result of the last lookup when it is this chunk.
 static void chunk_drop_last_lookup(const Chunk *chunk) {
 	if (gChunksMetadata->lastchunkptr == chunk) {
@@ -1383,12 +1398,14 @@ Chunk *chunk_loaded_or_new(uint64_t chunkId) {
 
 /// @brief A plan's part on the registered chunkserver @p csid.
 ChunkMutationPlan::Part chunk_planned_part(uint16_t csid, ChunkPartType type) {
-	matocsserventry *connection = csdb_find(csid)->eptr;
+	const auto *server = csdb_find(csid);
+	matocsserventry *connection = server->eptr;
 	ChunkMutationPlan::Part part;
 	part.csid = csid;
 	part.ip = matocsserv_get_servip(connection);
 	part.port = matocsserv_get_servport(connection);
 	part.type = type;
+	part.connectionGeneration = server->connectionGeneration;
 	return part;
 }
 
@@ -1396,7 +1413,10 @@ ChunkMutationPlan::Part chunk_planned_part(uint16_t csid, ChunkPartType type) {
 /// removed from the registry (its id slot may already belong to another server).
 matocsserventry *chunk_planned_part_server(const ChunkMutationPlan::Part &part) {
 	const csdbentry *server = csdb_find(part.csid);
-	if (server == nullptr || server->eptr == nullptr) { return nullptr; }
+	if (server == nullptr || server->eptr == nullptr ||
+	    server->connectionGeneration != part.connectionGeneration) {
+		return nullptr;
+	}
 	const uint32_t ip = matocsserv_get_servip(server->eptr);
 	const uint16_t port = matocsserv_get_servport(server->eptr);
 	return ip == part.ip && port == part.port ? server->eptr : nullptr;
@@ -1448,7 +1468,8 @@ void chunk_create_operation(Chunk *&createdChunk, uint64_t chunkId, uint8_t goal
 static ChunkPart *chunk_planned_live_part(Chunk *chunk, const ChunkMutationPlan::Part &planned) {
 	if (chunk_planned_part_server(planned) == nullptr) { return nullptr; }
 	auto part = std::find_if(chunk->parts.begin(), chunk->parts.end(), [&](const ChunkPart &p) {
-		return p.csid == planned.csid && p.type == planned.type && p.is_valid();
+		return p.csid == planned.csid && p.type == planned.type && p.is_valid() &&
+		       p.connectionGeneration == planned.connectionGeneration;
 	});
 	return part == chunk->parts.end() ? nullptr : &*part;
 }
@@ -1494,6 +1515,20 @@ void chunk_increase_version_operation(Chunk *chunk, bool needsLocking,
 	chunk->operation = Chunk::SET_VERSION;
 	chunk->version++;
 	chunk_invalidate_stale_parts(chunk);
+}
+
+bool chunk_get_part_state(matocsserventry *server, uint64_t chunkId, ChunkPartType type,
+                          ChunkPartState &state) {
+	auto *chunk = chunk_find(chunkId);
+	if (chunk == nullptr) { return false; }
+	for (const auto &part : chunk->parts) {
+		if (part.server() == server && part.type == type) {
+			state = {chunk->version, part.version, part.is_valid(), part.is_busy(),
+			         part.is_todel()};
+			return true;
+		}
+	}
+	return false;
 }
 
 /// Share the rule for locking a part on its chunkserver so reply prediction and the lock
@@ -2539,6 +2574,13 @@ void chunk_server_has_chunk(matocsserventry *ptr, uint64_t chunkid, uint32_t ver
 			// including one triggered by an on-demand query. Preserve the known current
 			// version and leave BUSY state for the operation's completion to clear.
 			if (new_version < c->version && part.version == c->version && part.is_valid()) {
+				// Refresh conflicting disk flags when possible. Without query support,
+				// allow stale reports to set to-delete, but never clear it.
+				if (part.is_todel() != todel &&
+				    !matocsserv_refresh_chunk_disk_state(ptr, chunkid, chunkType) && todel) {
+					part.mark_todel();
+					c->updateStats();
+				}
 				return;
 			}
 
@@ -2627,8 +2669,7 @@ void chunk_server_disconnected(matocsserventry */*ptr*/, const MediaLabel &label
 	gCurrentChunkInZombieLoopIndex = 0;
 	eventloop_make_next_poll_nonblocking();
 	fs_cs_disconnected();
-	gChunksMetadata->lastchunkid = 0;
-	gChunksMetadata->lastchunkptr = NULL;
+	chunk_invalidate_last_lookup();
 }
 
 void chunk_server_unlabelled_connected() {
@@ -3910,6 +3951,16 @@ bool chunk_server_holds_valid_part(uint64_t chunkid, matocsserventry *server) {
 	if (c == nullptr || server == nullptr) { return false; }
 	return std::any_of(c->parts.begin(), c->parts.end(), [&](const ChunkPart &part) {
 		return part.server() == server && part.is_valid() && part.version == c->version;
+	});
+}
+
+bool chunk_server_holds_valid_part(uint64_t chunkid, matocsserventry *server,
+                                   ChunkPartType partType) {
+	Chunk *c = chunk_find(chunkid);
+	if (c == nullptr || server == nullptr) { return false; }
+	return std::any_of(c->parts.begin(), c->parts.end(), [&](const ChunkPart &part) {
+		return part.server() == server && part.type == partType && part.is_valid() &&
+		       part.version == c->version;
 	});
 }
 

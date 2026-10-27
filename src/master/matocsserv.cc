@@ -36,6 +36,7 @@
 #include <ctime>
 #include <iterator>
 #include <list>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -156,8 +157,38 @@ private:
 	State state_{State::kComplete};
 };
 
+// Record visits and part checks allowed per peer in one scheduler invocation.
+constexpr std::size_t kDiskStateRefreshPeerQuantum = 64;
+// Cooperative time budget shared by all peers in one refresh-processing invocation.
+constexpr auto kDiskStateRefreshTimeBudget = std::chrono::milliseconds(2);
+// Cooldown before retrying an unanswered query or parts omitted from a reply.
+constexpr auto kDiskStateRefreshRetryDelay = std::chrono::seconds(1);
+
+struct PendingDiskStateRefresh {
+	// Part types still needing a fresh disk-state report.
+	std::vector<ChunkPartType> parts;
+	// In-flight query generation; zero when no query is outstanding.
+	uint64_t generation{0};
+	// Reply timeout for the current in-flight query.
+	SteadyTimePoint deadline{};
+	// Earliest next query time after a timeout or an incomplete reply.
+	SteadyTimePoint notBefore{};
+	// Next part to validate when resuming a work-limited scheduler slice.
+	std::size_t nextPart{0};
+	// Previous/next IDs in this connection's circular pending queue.
+	// ID-based links remain valid when the owning map rehashes.
+	uint64_t previousPendingId{0};
+	uint64_t nextPendingId{0};
+};
+
+// Only the small active-peer list needs separately allocated stable positions.
+static std::list<matocsserventry *> gDiskStateRefreshServers;
+
 struct matocsserventry {
 	matocsserventry() : inputPacket(kMaxPacketSize) {}
+	~matocsserventry() {
+		if (diskStateRefreshPosition) { gDiskStateRefreshServers.erase(*diskStateRefreshPosition); }
+	}
 
 	ChunkserverConnectionMode mode;
 	int sock;
@@ -230,6 +261,19 @@ struct matocsserventry {
 		pullInitialCreditsPending = 0;
 		pullCreditsOwed = 0;
 	}
+	// Separate from client location queries and discarded with this connection.
+	std::unordered_map<uint64_t, PendingDiskStateRefresh> diskStateRefreshes;
+
+	// The map owns the circular queue; its emptiness determines whether head is valid.
+	uint64_t diskStateRefreshHead{0};
+
+	// Sent in deadline order, so timeouts never wait behind a large unsent backlog.
+	// At most 128 entries: ordered linear removal avoids per-record iterator storage.
+	std::vector<uint64_t> diskStateRefreshOutstanding;
+
+	// Tracks active-peer membership and enables O(1) removal on deactivation
+	// or disconnect. One handle per connection, not per pending chunk.
+	std::optional<std::list<matocsserventry *>::iterator> diskStateRefreshPosition;
 
 	static bool lessUsedAndLoaded(matocsserventry *first, matocsserventry *second) {
 		double first_load_penalty = gLoadFactorPenalty * (double)first->load_factor / 100.;
@@ -249,6 +293,29 @@ std::vector<std::vector<uint8_t>> take_output_packets(matocsserventry *server) {
 	for (auto &packet : server->outputPackets) { packets.push_back(std::move(packet.packet)); }
 	server->outputPackets.clear();
 	return packets;
+}
+
+void rehash_disk_state_refreshes(matocsserventry *server) {
+	server->diskStateRefreshes.rehash(server->diskStateRefreshes.bucket_count() * 2 + 1);
+}
+
+void fill_output_packets(matocsserventry *server) {
+	for (std::size_t count = 0; count < kDiskStateRefreshOutputLimit; ++count) {
+		server->outputPackets.emplace_back(PacketHeader{ANTOAN_NOP, 0});
+	}
+}
+
+void expire_disk_state_refresh(matocsserventry *server, uint64_t chunkId, SteadyTimePoint now) {
+	auto &refresh = server->diskStateRefreshes.at(chunkId);
+	refresh.deadline = now;
+	auto &outstanding = server->diskStateRefreshOutstanding;
+	const auto position = std::find(outstanding.begin(), outstanding.end(), chunkId);
+	sassert(position != outstanding.end());
+	std::rotate(outstanding.begin(), position, std::next(position));
+}
+
+std::size_t pending_disk_state_refreshes(const matocsserventry *server) {
+	return server->diskStateRefreshes.size();
 }
 
 }  // namespace matocsserv_test
@@ -304,6 +371,9 @@ static uint64_t gNextChunkQueryGeneration = 1;
 
 static bool matocsserv_can_answer_chunk_queries(const matocsserventry *eptr);
 static void matocsserv_resolve_chunk_query(uint64_t chunkId, bool complete);
+static void matocsserv_erase_disk_state_refresh(matocsserventry *server, uint64_t chunkId);
+static void matocsserv_retry_disk_state_refresh(matocsserventry *server, uint64_t chunkId,
+                                                SteadyTimePoint now);
 
 static uint64_t matocsserv_new_chunk_query_generation() {
 	const uint64_t generation = gNextChunkQueryGeneration++;
@@ -947,7 +1017,8 @@ int matocsserv_send_querychunks(matocsserventry *eptr, uint64_t generation,
 /// The reply to a query. A chunkserver that tells whether its startup scan has ended sends
 /// that with the reply; the reply of one that does not names the parts it holds and says nothing
 /// about a part it does not name.
-void matocsserv_got_querychunks(matocsserventry *eptr, const std::vector<uint8_t> &data) {
+void matocsserv_got_querychunks(matocsserventry *eptr, const std::vector<uint8_t> &data,
+                                SteadyTimePoint now) {
 	if (eptr->csdb == nullptr) {
 		safs::log_warn("chunk query reply from an unregistered chunkserver");
 		eptr->mode = ChunkserverConnectionMode::KILL;
@@ -972,6 +1043,30 @@ void matocsserv_got_querychunks(matocsserventry *eptr, const std::vector<uint8_t
 	// Identity backends validate and publish their own query evidence.
 	if (gChunkOperations->requestsChunkserverIdentity()) { return; }
 
+	// Acknowledge only found parts; outstanding-ID removal scans at most 128 entries.
+	for (const auto &chunk : found) {
+		auto refreshIter = eptr->diskStateRefreshes.find(chunk.id);
+		if (refreshIter == eptr->diskStateRefreshes.end() || generation == 0 ||
+		    refreshIter->second.generation != generation) {
+			continue;
+		}
+		std::erase(refreshIter->second.parts, chunk.type);
+		refreshIter->second.nextPart = 0;
+		if (refreshIter->second.parts.empty()) {
+			matocsserv_erase_disk_state_refresh(eptr, chunk.id);
+		}
+	}
+
+	for (const auto chunkId : queriedChunkIds) {
+		auto refreshIter = eptr->diskStateRefreshes.find(chunkId);
+		if (refreshIter != eptr->diskStateRefreshes.end() && generation != 0 &&
+		    refreshIter->second.generation == generation) {
+			// Missing types may be locked, even if other parts of this chunk were found.
+			matocsserv_retry_disk_state_refresh(eptr, chunkId, now);
+		}
+	}
+
+	// Clear matching refreshes before applying reports: stale replies can queue another.
 	// Late positive locations remain useful after their query attempt expires.
 	if (!found.empty()) { gChunkOperations->serverHasChunks(eptr, found); }
 	for (const auto chunkId : queriedChunkIds) {
@@ -1557,6 +1652,184 @@ bool matocsserv_has_incomplete_chunk_registration() {
 
 bool matocsserv_inventory_complete(const matocsserventry *eptr) {
 	return eptr->chunkRegistrationComplete;
+}
+
+bool matocsserv_refresh_chunk_disk_state(matocsserventry *server, uint64_t chunkId,
+                                         ChunkPartType partType) {
+	// Identity backends own query generations and validate their own disk evidence.
+	if (gChunkOperations->requestsChunkserverIdentity()) { return true; }
+
+	if (!matocsserv_can_answer_chunk_queries(server)) { return false; }
+
+	auto [iter, inserted] = server->diskStateRefreshes.try_emplace(chunkId);
+	auto &refresh = iter->second;
+
+	if (inserted) {
+		if (server->diskStateRefreshes.size() == 1) {
+			server->diskStateRefreshHead = chunkId;
+			refresh.previousPendingId = refresh.nextPendingId = chunkId;
+		} else {
+			auto &head = server->diskStateRefreshes.at(server->diskStateRefreshHead);
+			auto &tail = server->diskStateRefreshes.at(head.previousPendingId);
+			refresh.previousPendingId = head.previousPendingId;
+			refresh.nextPendingId = server->diskStateRefreshHead;
+			tail.nextPendingId = chunkId;
+			head.previousPendingId = chunkId;
+		}
+		if (!server->diskStateRefreshPosition) {
+			server->diskStateRefreshPosition =
+			    gDiskStateRefreshServers.insert(gDiskStateRefreshServers.end(), server);
+		}
+	}
+
+	if (std::find(refresh.parts.begin(), refresh.parts.end(), partType) == refresh.parts.end()) {
+		refresh.parts.push_back(partType);
+	}
+	return true;
+}
+
+static void matocsserv_deactivate_disk_state_refreshes(matocsserventry *server) {
+	if (server->diskStateRefreshPosition) {
+		gDiskStateRefreshServers.erase(*server->diskStateRefreshPosition);
+		server->diskStateRefreshPosition.reset();
+	}
+}
+
+static void matocsserv_erase_disk_state_refresh(matocsserventry *server, uint64_t chunkId) {
+	auto iter = server->diskStateRefreshes.find(chunkId);
+	sassert(iter != server->diskStateRefreshes.end());
+	auto &refresh = iter->second;
+
+	// Unlink while the record and its neighbors are still in the map.
+	if (server->diskStateRefreshes.size() == 1) {
+		server->diskStateRefreshHead = 0;
+	} else {
+		auto &previous = server->diskStateRefreshes.at(refresh.previousPendingId);
+		auto &next = server->diskStateRefreshes.at(refresh.nextPendingId);
+		previous.nextPendingId = refresh.nextPendingId;
+		next.previousPendingId = refresh.previousPendingId;
+
+		if (server->diskStateRefreshHead == chunkId) {
+			server->diskStateRefreshHead = refresh.nextPendingId;
+		}
+	}
+
+	if (refresh.generation != 0) { std::erase(server->diskStateRefreshOutstanding, chunkId); }
+	server->diskStateRefreshes.erase(iter);
+
+	// An empty backlog no longer needs a turn in the active-peer scheduler.
+	if (server->diskStateRefreshes.empty()) { matocsserv_deactivate_disk_state_refreshes(server); }
+}
+
+static void matocsserv_retry_disk_state_refresh(matocsserventry *server, uint64_t chunkId,
+                                                SteadyTimePoint now) {
+	auto &refresh = server->diskStateRefreshes.at(chunkId);
+	std::erase(server->diskStateRefreshOutstanding, chunkId);
+	refresh.generation = 0;
+	refresh.nextPart = 0;
+	refresh.notBefore = now + kDiskStateRefreshRetryDelay;
+}
+
+// The clock budget is cooperative: a single registry lookup cannot be preempted.
+// The independent work budget makes the backlog bound deterministic and testable.
+std::size_t matocsserv_process_disk_state_refreshes(std::chrono::microseconds timeBudget,
+                                                    SteadyTimePoint now) {
+	ActiveLoopWatchdog watchdog(timeBudget);
+	watchdog.start();
+
+	std::size_t work = 0;
+	const auto exhausted = [&] {
+		return timeBudget <= std::chrono::microseconds::zero() ||
+		       work >= kDiskStateRefreshWorkLimit || watchdog.expired();
+	};
+
+	std::size_t serversLeft = gDiskStateRefreshServers.size();
+	while (serversLeft-- > 0 && !gDiskStateRefreshServers.empty() && !exhausted()) {
+		// Rotate first so a budget-limited invocation leaves the next peer at the front.
+		auto *server = gDiskStateRefreshServers.front();
+		gDiskStateRefreshServers.splice(gDiskStateRefreshServers.end(), gDiskStateRefreshServers,
+		                                *server->diskStateRefreshPosition);
+		++work;
+
+		if (!matocsserv_can_answer_chunk_queries(server)) {
+			matocsserv_deactivate_disk_state_refreshes(server);
+			continue;
+		}
+
+		const auto peerStart = work;
+		const auto peerExhausted = [&] {
+			return exhausted() || work - peerStart >= kDiskStateRefreshPeerQuantum;
+		};
+
+		// Retry expired queries before the unsent backlog, within the same work budget.
+		while (!server->diskStateRefreshOutstanding.empty() && !peerExhausted()) {
+			const auto oldestId = server->diskStateRefreshOutstanding.front();
+			const auto &oldest = server->diskStateRefreshes.at(oldestId);
+			if (oldest.deadline > now) { break; }
+			++work;
+			matocsserv_retry_disk_state_refresh(server, oldestId, now);
+		}
+
+		std::vector<uint64_t> chunkIds;
+		uint64_t generation = 0;
+
+		std::size_t recordsLeft = server->diskStateRefreshes.size();
+
+		while (recordsLeft-- > 0 && !server->diskStateRefreshes.empty() && !peerExhausted()) {
+			// Advance before validation: the current record may be removed below.
+			const auto chunkId = server->diskStateRefreshHead;
+			auto &refresh = server->diskStateRefreshes.at(chunkId);
+			server->diskStateRefreshHead = refresh.nextPendingId;
+			++work;
+
+			// Resume part validation too: one ID can contain multiple EC part types.
+			while (refresh.nextPart < refresh.parts.size() && !peerExhausted()) {
+				++work;
+				if (chunk_server_holds_valid_part(chunkId, server,
+				                                  refresh.parts[refresh.nextPart])) {
+					++refresh.nextPart;
+				} else {
+					// Validate the replacement at the same index on the next iteration.
+					refresh.parts[refresh.nextPart] = refresh.parts.back();
+					refresh.parts.pop_back();
+				}
+			}
+
+			if (refresh.parts.empty()) {
+				matocsserv_erase_disk_state_refresh(server, chunkId);
+				continue;
+			}
+
+			if (refresh.nextPart != refresh.parts.size()) { continue; }
+			refresh.nextPart = 0;
+
+			// Keep waiting/retry records queued, and send only when the peer has capacity.
+			if (refresh.generation != 0 || refresh.notBefore > now) { continue; }
+			if (server->diskStateRefreshOutstanding.size() >= kDiskStateRefreshOutstandingLimit ||
+			    server->outputPackets.size() >= kDiskStateRefreshOutputLimit) {
+				continue;
+			}
+
+			if (generation == 0) { generation = matocsserv_new_chunk_query_generation(); }
+			refresh.generation = generation;
+			refresh.deadline = now + std::chrono::milliseconds(server->timeout);
+			server->diskStateRefreshOutstanding.push_back(chunkId);
+			chunkIds.push_back(chunkId);
+		}
+
+		// Serialize the selected IDs as this peer's query batch.
+		for (const auto &group : matocsserv_split_chunk_query_ids(chunkIds)) {
+			OutputPacket packet;
+			matocs::queryChunks::serialize(packet.packet, generation, group);
+			server->outputPackets.push_back(std::move(packet));
+		}
+	}
+
+	return work;
+}
+
+static void matocsserv_disk_state_refreshes_check() {
+	matocsserv_process_disk_state_refreshes(kDiskStateRefreshTimeBudget, SteadyClock::now());
 }
 
 std::vector<std::vector<uint64_t>> matocsserv_split_chunk_query_ids(
@@ -2647,5 +2920,7 @@ int matocsserv_init() {
 	// maximum. The check returns immediately when nothing is pending.
 	eventloop_timeregister_ms(kPendingChunkQueriesCheckPeriod_ms,
 	                          matocsserv_pending_chunk_queries_check);
+	// Short continuations drain large backlogs without monopolizing an event-loop turn.
+	eventloop_timeregister_ms(10, matocsserv_disk_state_refreshes_check);
 	return 0;
 }
