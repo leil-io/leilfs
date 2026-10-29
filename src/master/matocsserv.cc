@@ -327,10 +327,13 @@ struct PendingChunkQuery {
 	uint32_t outstandingReplies = 0;
 	// Missing scan readiness or a busy part makes this attempt inconclusive.
 	bool incomplete = false;
+	/// Restricts this attempt to peers whose inventories are incomplete.
+	bool registeringOnly = false;
 };
 
 /// Chunk ids currently being resolved by on-demand queries.
 static std::unordered_map<uint64_t, PendingChunkQuery> gPendingChunkQueries;
+static uint64_t gChunkQueryConnectionGeneration = 1;
 
 // Avoid a warning per request while the query cap remains saturated.
 static bool gOnDemandChunkQueryLimitWarningEmitted = false;
@@ -1519,6 +1522,7 @@ void matocsserv_register_host(matocsserventry *eptr, uint32_t version, uint32_t 
 	}
 
 	// Initialize chunk-registration tracking after accepting the host.
+	++gChunkQueryConnectionGeneration;
 	eptr->registrationChunksSeen = false;
 	eptr->chunkRegistrationComplete = false;
 	eptr->pullRegistration = false;
@@ -1578,6 +1582,42 @@ static bool matocsserv_can_answer_chunk_queries(const matocsserventry *eptr) {
 	return eptr->mode == ChunkserverConnectionMode::CONNECTED && eptr->csdb != nullptr &&
 	       !eptr->registrationState.identityPending() &&
 	       eptr->version >= kFirstVersionWithChunkLocationQuery;
+}
+
+bool ChunkMutationDiscovery::requiresQuery(const ChunkMutationPlan &plan, bool inventoryIncomplete,
+                                           uint64_t currentConnectionGeneration) {
+	const bool missingLocations =
+	    plan.status == SAUNAFS_ERROR_CHUNKLOST || plan.status == SAUNAFS_ERROR_NOCHUNKSERVERS;
+	const bool versionMove =
+	    plan.targetChunkId == plan.chunkId && plan.targetVersion > plan.chunkVersion;
+	if (!inventoryIncomplete || plan.chunkId == 0 || (!missingLocations && !versionMove)) {
+		return false;
+	}
+	if (complete && chunkId == plan.chunkId && version == plan.chunkVersion &&
+	    connectionGeneration == currentConnectionGeneration) {
+		return false;
+	}
+	*this = {plan.chunkId, plan.chunkVersion, currentConnectionGeneration, false};
+	return true;
+}
+
+uint8_t matocsserv_check_mutation_discovery(const ChunkMutationPlan &plan,
+                                            ChunkMutationDiscovery &discovery) {
+	if (gChunkOperations->requestsChunkserverIdentity()) { return SAUNAFS_STATUS_OK; }
+
+	bool inventoryIncomplete = false;
+	for (const auto &entry : matocsservList) {
+		if (entry->mode != ChunkserverConnectionMode::CONNECTED || entry->csdb == nullptr ||
+		    entry->chunkRegistrationComplete) {
+			continue;
+		}
+		inventoryIncomplete = true;
+		// A legacy or handshaking peer cannot confirm its unreported copies yet.
+		if (!matocsserv_can_answer_chunk_queries(entry.get())) { discovery.complete = false; }
+	}
+	return discovery.requiresQuery(plan, inventoryIncomplete, gChunkQueryConnectionGeneration)
+	           ? SAUNAFS_ERROR_NOCHUNKSERVERS
+			   : SAUNAFS_STATUS_OK;
 }
 
 void matocsserv_refresh_chunk_disk_state(matocsserventry *server, uint64_t chunkId,
@@ -1787,6 +1827,9 @@ std::vector<std::vector<uint64_t>> matocsserv_split_chunk_query_ids(
 }
 
 /// Completes the on-demand query for \p chunkId and wakes its waiters.
+/// @param chunkId Chunk whose pending query and waiters are resolved.
+/// @param complete All queried peers answered after scanning, without busy parts;
+///        false on timeout or when no target remained.
 static void matocsserv_resolve_chunk_query(uint64_t chunkId, bool complete) {
 	gPendingChunkQueries.erase(chunkId);
 	if (gOnDemandChunkQueryLimit == 0 ||
@@ -1801,7 +1844,7 @@ uint32_t matocsserv_get_on_demand_chunk_query_waiter_limit() {
 	return kMaxOnDemandChunkQueryWaiters;
 }
 
-bool matocsserv_query_chunk_location(uint64_t chunkId) {
+bool matocsserv_query_chunk_location(uint64_t chunkId, bool registeringOnly) {
 	// Backend checks own their query generations and completion accounting.
 	if (gChunkOperations->requestsChunkserverIdentity()) { return false; }
 	if (gPendingChunkQueries.find(chunkId) != gPendingChunkQueries.end()) {
@@ -1814,7 +1857,7 @@ bool matocsserv_query_chunk_location(uint64_t chunkId) {
 			if (!gOnDemandChunkQueryLimitWarningEmitted) {
 				safs::log_warn(
 				    "on-demand chunk-location query limit reached ({}); returning new requests "
-				    "with currently known locations",
+				    "without starting another query",
 				    gOnDemandChunkQueryLimit);
 				gOnDemandChunkQueryLimitWarningEmitted = true;
 			}
@@ -1826,7 +1869,8 @@ bool matocsserv_query_chunk_location(uint64_t chunkId) {
 
 	bool anyTarget = false;
 	for (const auto &entry : matocsservList) {
-		if (matocsserv_can_answer_chunk_queries(entry.get())) {
+		if (matocsserv_can_answer_chunk_queries(entry.get()) &&
+		    (!registeringOnly || !entry->chunkRegistrationComplete)) {
 			anyTarget = true;
 			break;
 		}
@@ -1836,7 +1880,8 @@ bool matocsserv_query_chunk_location(uint64_t chunkId) {
 	gPendingChunkQueries.emplace(
 	    chunkId, PendingChunkQuery{
 	                 .deadline = Timeout(std::chrono::milliseconds(gOnDemandChunkQueryTimeout_ms)),
-	                 .outstandingReplies = 0});
+	                 .outstandingReplies = 0,
+	                 .registeringOnly = registeringOnly});
 	gChunkQueryIdsToSend.push_back(chunkId);
 	matocsserv_update_pending_chunk_query_gauge();
 
@@ -1860,19 +1905,26 @@ void matocsserv_flush_chunk_queries() {
 		}
 	}
 
-	uint32_t targetCount = 0;
 	for (auto &entry : matocsservList) {
 		auto *eptr = entry.get();
 		if (!matocsserv_can_answer_chunk_queries(eptr)) { continue; }
 
 		for (const auto &[generation, generationChunkIds] : idsByGeneration) {
-			for (const auto &idGroup : matocsserv_split_chunk_query_ids(generationChunkIds)) {
+			std::vector<uint64_t> idsForPeer;
+			for (const auto chunkId : generationChunkIds) {
+				auto &query = gPendingChunkQueries.at(chunkId);
+				// Completed inventories already supplied their copies. Mutation discovery
+				// needs only the peers whose replicas may still be unreported.
+				if (query.registeringOnly && eptr->chunkRegistrationComplete) { continue; }
+				idsForPeer.push_back(chunkId);
+				++query.outstandingReplies;
+			}
+			for (const auto &idGroup : matocsserv_split_chunk_query_ids(idsForPeer)) {
 				OutputPacket outPacket;
 				matocs::queryChunks::serialize(outPacket.packet, generation, idGroup);
 				eptr->outputPackets.push_back(std::move(outPacket));
 			}
 		}
-		++targetCount;
 	}
 
 	for (const auto &generationEntry : idsByGeneration) {
@@ -1880,9 +1932,8 @@ void matocsserv_flush_chunk_queries() {
 			auto queryIter = gPendingChunkQueries.find(chunkId);
 			if (queryIter == gPendingChunkQueries.end()) { continue; }
 
-			queryIter->second.outstandingReplies += targetCount;
 			if (queryIter->second.outstandingReplies == 0) {
-				// All eligible chunkservers disappeared since the id was queued
+				// No peer was targeted: candidates became ineligible or finished registration.
 				matocsserv_resolve_chunk_query(chunkId, false);
 			}
 		}
@@ -2671,6 +2722,7 @@ void matocsserv_serve(const std::vector<pollfd> &pdesc) {
 				gRegistrationBudgetCursor = matocsservList.end();
 			}
 
+			++gChunkQueryConnectionGeneration;
 			gChunkOperations->serverDisconnected(eptr, eptr->label);
 
 			if (eptr->csdb) { csdb_lost_connection(eptr->servip, eptr->servport); }
