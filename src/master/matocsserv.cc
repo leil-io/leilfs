@@ -39,6 +39,7 @@
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common/counting_sort.h"
@@ -122,6 +123,33 @@ constexpr uint32_t kSpacePktUsedTotal = 16;           // usedspace(8) + totalspa
 constexpr uint32_t kSpacePktWithToDelSpace = 32;      // + todelusedspace(8) + todeltotalspace(8)
 constexpr uint32_t kSpacePktWithCountsAndToDel = 40;  // + chunkscount(4) + todelchunkscount(4)
 
+// Record visits and part checks allowed per peer in one scheduler invocation.
+constexpr std::size_t kDiskStateRefreshPeerQuantum = 64;
+// Cooperative time budget shared by all peers in one refresh-processing invocation.
+constexpr auto kDiskStateRefreshTimeBudget = std::chrono::milliseconds(2);
+// Cooldown before retrying an unanswered query or parts omitted from a reply.
+constexpr auto kDiskStateRefreshRetryDelay = std::chrono::seconds(1);
+
+struct PendingDiskStateRefresh {
+	// Part types still needing a fresh disk-state report.
+	std::vector<ChunkPartType> parts;
+	// In-flight query generation; zero when no query is outstanding.
+	uint64_t generation{0};
+	// Reply timeout for the current in-flight query.
+	SteadyTimePoint deadline{};
+	// Earliest next query time after a timeout or an incomplete reply.
+	SteadyTimePoint notBefore{};
+	// Next part to validate when resuming a work-limited scheduler slice.
+	std::size_t nextPart{0};
+	// Previous/next IDs in this connection's circular pending queue.
+	// ID-based links remain valid when the owning map rehashes.
+	uint64_t previousPendingId{0};
+	uint64_t nextPendingId{0};
+};
+
+// Only the small active-peer list needs separately allocated stable positions.
+static std::list<matocsserventry *> gDiskStateRefreshServers;
+
 // Number of incomplete inventories. Updated on transitions so client requests
 // and the idle registration-budget tick need no connection scan.
 static std::size_t gIncompleteChunkInventories = 0;
@@ -156,33 +184,6 @@ private:
 	};
 	State state_{State::kComplete};
 };
-
-// Record visits and part checks allowed per peer in one scheduler invocation.
-constexpr std::size_t kDiskStateRefreshPeerQuantum = 64;
-// Cooperative time budget shared by all peers in one refresh-processing invocation.
-constexpr auto kDiskStateRefreshTimeBudget = std::chrono::milliseconds(2);
-// Cooldown before retrying an unanswered query or parts omitted from a reply.
-constexpr auto kDiskStateRefreshRetryDelay = std::chrono::seconds(1);
-
-struct PendingDiskStateRefresh {
-	// Part types still needing a fresh disk-state report.
-	std::vector<ChunkPartType> parts;
-	// In-flight query generation; zero when no query is outstanding.
-	uint64_t generation{0};
-	// Reply timeout for the current in-flight query.
-	SteadyTimePoint deadline{};
-	// Earliest next query time after a timeout or an incomplete reply.
-	SteadyTimePoint notBefore{};
-	// Next part to validate when resuming a work-limited scheduler slice.
-	std::size_t nextPart{0};
-	// Previous/next IDs in this connection's circular pending queue.
-	// ID-based links remain valid when the owning map rehashes.
-	uint64_t previousPendingId{0};
-	uint64_t nextPendingId{0};
-};
-
-// Only the small active-peer list needs separately allocated stable positions.
-static std::list<matocsserventry *> gDiskStateRefreshServers;
 
 struct matocsserventry {
 	matocsserventry() : inputPacket(kMaxPacketSize) {}
@@ -240,7 +241,7 @@ struct matocsserventry {
 
 	// Bulk size negotiated for this connection at registration start.
 	uint32_t pullBulkSize{0};
-	/// Opening credits held until pull ordering is confirmed by REGISTER_SPACE.
+	/// Initial bulk credits held until REGISTER_SPACE confirms pull ordering.
 	uint32_t pullInitialCreditsPending{0};
 
 	/// Credit grants withheld because the global registration budget
@@ -255,12 +256,9 @@ struct matocsserventry {
 	/// rather than everything the connection has ever carried.
 	bool registrationChunksSeen{false};
 
-	// Discard queued credits and their pull-order confirmation.
-	void resetRegistrationCredits() {
-		pullRegistrationConfirmed = false;
-		pullInitialCreditsPending = 0;
-		pullCreditsOwed = 0;
-	}
+	// Client discovery queries still awaiting a reply from this connection.
+	std::unordered_set<uint64_t> pendingLocationQueries;
+
 	// Separate from client location queries and discarded with this connection.
 	std::unordered_map<uint64_t, PendingDiskStateRefresh> diskStateRefreshes;
 
@@ -274,6 +272,13 @@ struct matocsserventry {
 	// Tracks active-peer membership and enables O(1) removal on deactivation
 	// or disconnect. One handle per connection, not per pending chunk.
 	std::optional<std::list<matocsserventry *>::iterator> diskStateRefreshPosition;
+
+	// Discard queued credits and their pull-order confirmation.
+	void resetRegistrationCredits() {
+		pullRegistrationConfirmed = false;
+		pullInitialCreditsPending = 0;
+		pullCreditsOwed = 0;
+	}
 
 	static bool lessUsedAndLoaded(matocsserventry *first, matocsserventry *second) {
 		double first_load_penalty = gLoadFactorPenalty * (double)first->load_factor / 100.;
@@ -347,12 +352,19 @@ struct PendingChunkQuery {
 	/// Number of queried chunkservers which have not answered yet.
 	/// The waiters are resolved when it reaches zero or the deadline expires.
 	uint32_t outstandingReplies = 0;
-	// Missing scan readiness or a busy part makes this attempt inconclusive.
+	// Missing scan readiness, a busy part, or a lost reply makes this inconclusive.
 	bool incomplete = false;
+	/// Restricts this attempt to peers whose inventories are incomplete.
+	bool registeringOnly = false;
 };
 
 /// Chunk ids currently being resolved by on-demand queries.
 static std::unordered_map<uint64_t, PendingChunkQuery> gPendingChunkQueries;
+static uint64_t gChunkQueryConnectionGeneration = 1;
+
+void matocsserv_test::clear_chunk_query_reply_count(uint64_t chunkId) {
+	gPendingChunkQueries.at(chunkId).outstandingReplies = 0;
+}
 
 // Avoid a warning per request while the query cap remains saturated.
 static bool gOnDemandChunkQueryLimitWarningEmitted = false;
@@ -371,6 +383,8 @@ static uint64_t gNextChunkQueryGeneration = 1;
 
 static bool matocsserv_can_answer_chunk_queries(const matocsserventry *eptr);
 static void matocsserv_resolve_chunk_query(uint64_t chunkId, bool complete);
+static void matocsserv_retire_chunk_query_target(uint64_t chunkId, PendingChunkQuery &query,
+                                                 bool incomplete);
 static void matocsserv_erase_disk_state_refresh(matocsserventry *server, uint64_t chunkId);
 static void matocsserv_retry_disk_state_refresh(matocsserventry *server, uint64_t chunkId,
                                                 SteadyTimePoint now);
@@ -401,7 +415,8 @@ constexpr uint32_t kDefaultChunkRegistrationChunksPerSecond = 500000;
 /// Chunks per registration bulk, dictated to pull-mode chunkservers.
 static uint32_t gChunkRegistrationBulkSize = kDefaultChunkRegistrationBulkSize;
 /// Bulks a pull-mode chunkserver may have in flight.
-static uint32_t gChunkRegistrationMaxBulksInFlightPerCs = kDefaultChunkRegistrationMaxBulksInFlightPerCs;
+static uint32_t gChunkRegistrationMaxBulksInFlightPerCs =
+    kDefaultChunkRegistrationMaxBulksInFlightPerCs;
 /// Global registration ingest budget, chunks per second; 0 disables pacing.
 /// This is the DOS guard for a mass reconnect (e.g. after a failover).
 static uint32_t gChunkRegistrationChunksPerSecond = kDefaultChunkRegistrationChunksPerSecond;
@@ -1043,6 +1058,9 @@ void matocsserv_got_querychunks(matocsserventry *eptr, const std::vector<uint8_t
 	// Identity backends validate and publish their own query evidence.
 	if (gChunkOperations->requestsChunkserverIdentity()) { return; }
 
+	std::unordered_set<uint64_t> busyIds;
+	for (const auto &chunk : busy) { busyIds.insert(chunk.id); }
+
 	// Acknowledge only found parts; outstanding-ID removal scans at most 128 entries.
 	for (const auto &chunk : found) {
 		auto refreshIter = eptr->diskStateRefreshes.find(chunk.id);
@@ -1074,14 +1092,10 @@ void matocsserv_got_querychunks(matocsserventry *eptr, const std::vector<uint8_t
 		if (queryIter == gPendingChunkQueries.end() || queryIter->second.generation != generation) {
 			continue;
 		}
-		auto &query = queryIter->second;
-		query.incomplete |= discoveryReady == 0 ||
-		                    std::any_of(busy.begin(), busy.end(),
-		                                [chunkId](const auto &part) { return part.id == chunkId; });
-		if (query.outstandingReplies > 0) { --query.outstandingReplies; }
-		if (query.outstandingReplies == 0) {
-			matocsserv_resolve_chunk_query(chunkId, !query.incomplete);
-		}
+		// A duplicate or unsolicited reply cannot retire another peer's target.
+		if (eptr->pendingLocationQueries.erase(chunkId) == 0) { continue; }
+		matocsserv_retire_chunk_query_target(chunkId, queryIter->second,
+		                                     discoveryReady == 0 || busyIds.contains(chunkId));
 	}
 }
 
@@ -1467,12 +1481,14 @@ void matocsserv_send_register_host_response(matocsserventry *eptr) {
 		        ? gChunkRegistrationBulkSize
 		        : std::min(gChunkRegistrationBulkSize, gChunkRegistrationChunksPerSecond);
 
-		// Defer budgeted opening credits until REGISTER_SPACE confirms pull
+		// Defer budgeted initial credits until REGISTER_SPACE confirms pull
 		// ordering, so forced-push streams cannot consume them.
-		// Without a budget, grant the opening window immediately.
+		// Without a budget, grant the initial bulk allowance immediately.
 		const uint32_t initialCredits =
 		    gChunkRegistrationChunksPerSecond == 0 ? gChunkRegistrationMaxBulksInFlightPerCs : 0;
-		if (initialCredits == 0) { eptr->pullInitialCreditsPending = gChunkRegistrationMaxBulksInFlightPerCs; }
+		if (initialCredits == 0) {
+			eptr->pullInitialCreditsPending = gChunkRegistrationMaxBulksInFlightPerCs;
+		}
 
 		OutputPacket startPacket;
 		matocs::registerChunksStart::serialize(startPacket.packet, eptr->pullBulkSize,
@@ -1486,9 +1502,11 @@ void matocsserv_send_register_host_response(matocsserventry *eptr) {
 	// Ask the newly registered chunkserver about all pending location queries.
 	if (!gChunkOperations->requestsChunkserverIdentity() &&
 	    matocsserv_can_answer_chunk_queries(eptr) && !gPendingChunkQueries.empty()) {
-		matocsserv_assign_unassigned_query_generations();
 		std::unordered_map<uint64_t, std::vector<uint64_t>> idsByGeneration;
 		for (auto &[chunkId, query] : gPendingChunkQueries) {
+			// The regular flush includes this peer for queries not sent yet.
+			if (query.generation == 0) { continue; }
+			if (!eptr->pendingLocationQueries.insert(chunkId).second) { continue; }
 			idsByGeneration[query.generation].push_back(chunkId);
 			++query.outstandingReplies;
 		}
@@ -1584,6 +1602,7 @@ void matocsserv_register_host(matocsserventry *eptr, uint32_t version, uint32_t 
 	}
 
 	// Initialize chunk-registration tracking after accepting the host.
+	++gChunkQueryConnectionGeneration;
 	eptr->registrationChunksSeen = false;
 	eptr->chunkRegistrationComplete = false;
 	eptr->pullRegistration = false;
@@ -1637,9 +1656,8 @@ void matocsserv_space(matocsserventry *eptr, const uint8_t *data, uint32_t lengt
 	}
 }
 
-/// True when this connection can answer on-demand chunk queries. Registration
-/// completion is intentionally irrelevant because disk scans may report chunks
-/// after REGISTER_SPACE.
+/// Protocol eligibility for client discovery and targeted disk-state refreshes.
+/// Registration completion does not remove query support.
 static bool matocsserv_can_answer_chunk_queries(const matocsserventry *eptr) {
 	return eptr->mode == ChunkserverConnectionMode::CONNECTED && eptr->csdb != nullptr &&
 	       !eptr->registrationState.identityPending() &&
@@ -1650,8 +1668,52 @@ bool matocsserv_has_incomplete_chunk_registration() {
 	return gIncompleteChunkInventories != 0 && !gChunkOperations->requestsChunkserverIdentity();
 }
 
-bool matocsserv_inventory_complete(const matocsserventry *eptr) {
-	return eptr->chunkRegistrationComplete;
+uint64_t matocsserv_get_chunk_query_connection_generation() {
+	return gChunkQueryConnectionGeneration;
+}
+
+bool ChunkMutationDiscovery::requiresQuery(const ChunkMutationPlan &plan, bool inventoryIncomplete,
+                                           uint64_t currentConnectionGeneration) {
+	const bool missingLocations =
+	    plan.status == SAUNAFS_ERROR_CHUNKLOST || plan.status == SAUNAFS_ERROR_NOCHUNKSERVERS;
+	const bool versionMove =
+	    plan.targetChunkId == plan.chunkId && plan.targetVersion > plan.chunkVersion;
+
+	// Parity truncation needs client-side zeroing, even if its write start would
+	// reuse the current version. Confirm locations before authorizing that work.
+	const bool clientAssistedTruncate = plan.status == SAUNAFS_ERROR_NOTPOSSIBLE;
+	if (!inventoryIncomplete || plan.chunkId == 0 ||
+	    (!missingLocations && !versionMove && !clientAssistedTruncate)) {
+		return false;
+	}
+	if (complete && chunkId == plan.chunkId && version == plan.chunkVersion &&
+	    connectionGeneration == currentConnectionGeneration) {
+		return false;
+	}
+	*this = {plan.chunkId, plan.chunkVersion, currentConnectionGeneration, false};
+	return true;
+}
+
+uint8_t matocsserv_check_mutation_discovery(const ChunkMutationPlan &plan,
+                                            ChunkMutationDiscovery &discovery) {
+	// Ending the last inventory cannot confirm an unanswered attempt. Refuse
+	// that request conservatively; a fresh request uses the current inventory.
+	const bool unanswered = discovery.chunkId != 0 && !discovery.complete;
+	if (!matocsserv_has_incomplete_chunk_registration() && !unanswered) {
+		return SAUNAFS_STATUS_OK;
+	}
+
+	// A legacy peer cannot confirm its unreported copies. A complete goal on
+	// known destinations makes any such copy extra; queryable peers still must answer.
+	const bool fullGoal = gUnqueryableChunkInventories != 0 && chunk_mutation_has_full_goal(plan);
+	if (gUnqueryableChunkInventories != 0 && !fullGoal) { discovery.complete = false; }
+	const bool inventoryIncomplete =
+	    gIncompleteChunkInventories > (fullGoal ? gUnqueryableChunkInventories : 0);
+
+	return discovery.requiresQuery(plan, inventoryIncomplete || unanswered,
+	                               gChunkQueryConnectionGeneration)
+	           ? SAUNAFS_ERROR_NOCHUNKSERVERS
+			   : SAUNAFS_STATUS_OK;
 }
 
 bool matocsserv_refresh_chunk_disk_state(matocsserventry *server, uint64_t chunkId,
@@ -1864,7 +1926,14 @@ std::vector<std::vector<uint64_t>> matocsserv_split_chunk_query_ids(
 }
 
 /// Completes the on-demand query for \p chunkId and wakes its waiters.
+/// @param chunkId Chunk whose pending query and waiters are resolved.
+/// @param complete All queried peers answered after scanning, without busy parts;
+///        false on timeout, a lost reply, or when no target remained.
 static void matocsserv_resolve_chunk_query(uint64_t chunkId, bool complete) {
+	// Retire timed-out targets before another attempt can reuse this chunk ID.
+	if (gPendingChunkQueries.at(chunkId).outstandingReplies != 0) {
+		for (auto &peer : matocsservList) { peer->pendingLocationQueries.erase(chunkId); }
+	}
 	gPendingChunkQueries.erase(chunkId);
 	if (gOnDemandChunkQueryLimit == 0 ||
 	    gPendingChunkQueries.size() < gOnDemandChunkQueryLimit) {
@@ -1874,14 +1943,50 @@ static void matocsserv_resolve_chunk_query(uint64_t chunkId, bool complete) {
 	matoclserv_chunk_locations_resolved(chunkId, complete);
 }
 
+/// Retires a peer's owed reply and completes discovery when no targets remain.
+/// The caller has removed the peer's pending ID, but its reply is still counted.
+/// A zero count contradicts target tracking; warn and fail the attempt safely.
+/// @param chunkId Chunk whose query owns the target.
+/// @param query Active attempt; may be erased before this function returns.
+/// @param incomplete Whether the target disconnected or returned unready/busy evidence.
+static void matocsserv_retire_chunk_query_target(uint64_t chunkId, PendingChunkQuery &query,
+                                                 bool incomplete) {
+	if (query.outstandingReplies == 0) {
+		safs::log_warn(
+		    "chunk-location query has an outstanding reply count of zero for chunk {:016X}, "
+		    "generation {}; resolving discovery as incomplete",
+		    chunkId, query.generation);
+		// The count is inconsistent, so clear targets even though it says none remain.
+		// Do this before waking clients, which may start another attempt for this ID.
+		for (auto &peer : matocsservList) { peer->pendingLocationQueries.erase(chunkId); }
+		matocsserv_resolve_chunk_query(chunkId, false);
+		return;
+	}
+
+	query.incomplete |= incomplete;
+	if (--query.outstandingReplies == 0) {
+		matocsserv_resolve_chunk_query(chunkId, !query.incomplete);
+	}
+}
+
 uint32_t matocsserv_get_on_demand_chunk_query_waiter_limit() {
 	return kMaxOnDemandChunkQueryWaiters;
 }
 
-bool matocsserv_query_chunk_location(uint64_t chunkId) {
+uint32_t matocsserv_get_on_demand_chunk_query_timeout_ms() {
+	return gOnDemandChunkQueryTimeout_ms;
+}
+
+bool matocsserv_inventory_complete(const matocsserventry *eptr) {
+	return eptr->chunkRegistrationComplete;
+}
+
+bool matocsserv_query_chunk_location(uint64_t chunkId, bool registeringOnly) {
 	// Backend checks own their query generations and completion accounting.
 	if (gChunkOperations->requestsChunkserverIdentity()) { return false; }
+
 	if (!matocsserv_has_incomplete_chunk_registration()) { return false; }
+
 	if (gPendingChunkQueries.find(chunkId) != gPendingChunkQueries.end()) {
 		// Already being queried; the caller can wait for the same resolution
 		return true;
@@ -1892,7 +1997,7 @@ bool matocsserv_query_chunk_location(uint64_t chunkId) {
 			if (!gOnDemandChunkQueryLimitWarningEmitted) {
 				safs::log_warn(
 				    "on-demand chunk-location query limit reached ({}); returning new requests "
-				    "with currently known locations",
+				    "without starting another query",
 				    gOnDemandChunkQueryLimit);
 				gOnDemandChunkQueryLimitWarningEmitted = true;
 			}
@@ -1904,7 +2009,8 @@ bool matocsserv_query_chunk_location(uint64_t chunkId) {
 
 	bool anyTarget = false;
 	for (const auto &entry : matocsservList) {
-		if (matocsserv_can_answer_chunk_queries(entry.get())) {
+		if (matocsserv_can_answer_chunk_queries(entry.get()) &&
+		    (!registeringOnly || !entry->chunkRegistrationComplete)) {
 			anyTarget = true;
 			break;
 		}
@@ -1914,7 +2020,8 @@ bool matocsserv_query_chunk_location(uint64_t chunkId) {
 	gPendingChunkQueries.emplace(
 	    chunkId, PendingChunkQuery{
 	                 .deadline = Timeout(std::chrono::milliseconds(gOnDemandChunkQueryTimeout_ms)),
-	                 .outstandingReplies = 0});
+	                 .outstandingReplies = 0,
+	                 .registeringOnly = registeringOnly});
 	gChunkQueryIdsToSend.push_back(chunkId);
 	matocsserv_update_pending_chunk_query_gauge();
 
@@ -1947,19 +2054,27 @@ void matocsserv_flush_chunk_queries() {
 		}
 	}
 
-	uint32_t targetCount = 0;
 	for (auto &entry : matocsservList) {
 		auto *eptr = entry.get();
 		if (!matocsserv_can_answer_chunk_queries(eptr)) { continue; }
 
 		for (const auto &[generation, generationChunkIds] : idsByGeneration) {
-			for (const auto &idGroup : matocsserv_split_chunk_query_ids(generationChunkIds)) {
+			std::vector<uint64_t> idsForPeer;
+			for (const auto chunkId : generationChunkIds) {
+				auto &query = gPendingChunkQueries.at(chunkId);
+				// Completed inventories already supplied their copies. Mutation discovery
+				// needs only the peers whose replicas may still be unreported.
+				if (query.registeringOnly && eptr->chunkRegistrationComplete) { continue; }
+				if (!eptr->pendingLocationQueries.insert(chunkId).second) { continue; }
+				idsForPeer.push_back(chunkId);
+				++query.outstandingReplies;
+			}
+			for (const auto &idGroup : matocsserv_split_chunk_query_ids(idsForPeer)) {
 				OutputPacket outPacket;
 				matocs::queryChunks::serialize(outPacket.packet, generation, idGroup);
 				eptr->outputPackets.push_back(std::move(outPacket));
 			}
 		}
-		++targetCount;
 	}
 
 	for (const auto &generationEntry : idsByGeneration) {
@@ -1967,17 +2082,15 @@ void matocsserv_flush_chunk_queries() {
 			auto queryIter = gPendingChunkQueries.find(chunkId);
 			if (queryIter == gPendingChunkQueries.end()) { continue; }
 
-			queryIter->second.outstandingReplies += targetCount;
 			if (queryIter->second.outstandingReplies == 0) {
-				// All eligible chunkservers disappeared since the id was queued
+				// No peer was targeted: candidates became ineligible or finished registration.
 				matocsserv_resolve_chunk_query(chunkId, false);
 			}
 		}
 	}
 }
 
-/// Resolves the waiters of queries whose deadline expired (e.g. a queried
-/// chunkserver disconnected before answering). Runs once per second.
+/// Resolves unanswered queries whose deadline expired. Runs every 100 ms.
 void matocsserv_pending_chunk_queries_check() {
 	if (gPendingChunkQueries.empty()) { return; }
 
@@ -2191,7 +2304,7 @@ void matocsserv_sau_register_space(matocsserventry *eptr, const std::vector<uint
 		eptr->resetRegistrationCredits();
 	} else {
 		// A pull chunkserver sends REGISTER_SPACE before waiting for its first
-		// credit. Only now can the budgeted opening window be made payable.
+		// credit. Only now can initial credits enter the shared budget queue.
 		metrics::Counter::increment(eptr->pullInitialCreditsPending == 0
 		                                ? metrics::Counter::Master::CHUNK_REGISTRATION_UNPACED_START
 		                                : metrics::Counter::Master::CHUNK_REGISTRATION_PACED_START);
@@ -2752,13 +2865,21 @@ void matocsserv_serve(const std::vector<pollfd> &pdesc) {
 				gRegistrationBudgetCursor = matocsservList.end();
 			}
 
+			++gChunkQueryConnectionGeneration;
 			gChunkOperations->serverDisconnected(eptr, eptr->label);
 
 			if (eptr->csdb) { csdb_lost_connection(eptr->servip, eptr->servport); }
 
 			tcpclose(eptr->sock);
 
+			auto unanswered = std::move(eptr->pendingLocationQueries);
 			entriesIterator = matocsservList.erase(entriesIterator);
+			// Remove the inventory before waking clients, so replay sees the new peer set.
+			for (const auto chunkId : unanswered) {
+				auto queryIter = gPendingChunkQueries.find(chunkId);
+				if (queryIter == gPendingChunkQueries.end()) { continue; }
+				matocsserv_retire_chunk_query_target(chunkId, queryIter->second, true);
+			}
 
 			gSortedServersNeedsRefresh = true;
 		} else {

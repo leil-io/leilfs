@@ -18,8 +18,11 @@
 
 #include "common/platform.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -30,22 +33,32 @@
 #include <gtest/gtest.h>
 
 #include "common/event_loop.h"
+#include "common/goal.h"
 #include "common/saunafs_version.h"
 #include "common/slice_traits.h"
+#include "common/sockets.h"
+#include "config/cfg.h"
+#include "errors/leil_error_codes.h"
 #include "master/chunk_operations_in_memory.h"
+#include "master/chunks.h"
 #include "master/chunkserver_db.h"
 #include "master/filesystem.h"
+#include "master/filesystem_node.h"
+#include "master/filesystem_operations.h"
 #include "master/matocsserv.h"
 #include "protocol/cstoma.h"
 #include "protocol/matocs.h"
 #include "unittests/packet.h"
 
-// Exercise registration handlers without exposing the private connection definition.
+// Exercise the existing packet handlers while keeping the connection definition private.
 void matocsserv_sau_register_host(matocsserventry *, const std::vector<uint8_t> &);
 void matocsserv_sau_register_chunks(matocsserventry *, const std::vector<uint8_t> &);
 void matocsserv_sau_register_space(matocsserventry *, const std::vector<uint8_t> &);
 void matocsserv_sau_register_chunks_end(matocsserventry *, const std::vector<uint8_t> &);
 void matocsserv_pull_registration_budget_tick();
+void matocsserv_flush_chunk_queries();
+void matocsserv_pending_chunk_queries_check();
+void matocsserv_serve(const std::vector<pollfd> &);
 
 // A chunkserver drops the connection on any packet larger than
 // kMaxMasterToChunkserverPacketSize, so the master must never build a
@@ -212,8 +225,6 @@ TEST_F(MatocsservQueryReplyTest, BothBackendsReceiveTheSameScanningAndBusyEviden
 	EXPECT_FALSE(matocsserv_query_chunk_location(17));
 }
 
-}  // namespace
-
 class InventoryOperations : public ChunkOperationsInMemory {
 public:
 	bool requestsChunkserverIdentity() const override { return identity; }
@@ -308,6 +319,92 @@ protected:
 		return total;
 	}
 };
+
+class MatocsservQueryAccountingTest : public MatocsservInventoryTest {
+protected:
+	void SetUp() override {
+		MatocsservInventoryTest::SetUp();
+		first = connect(kFirstVersionWithPullChunkRegistration, true);
+		second = connect(kFirstVersionWithPullChunkRegistration, true);
+		matocsserv_test::take_output_packets(first);
+		matocsserv_test::take_output_packets(second);
+	}
+
+	uint64_t start(uint64_t chunkId) {
+		EXPECT_TRUE(matocsserv_query_chunk_location(chunkId));
+		matocsserv_flush_chunk_queries();
+		uint64_t generation = 0;
+		for (auto *server : {first, second}) {
+			auto packets = matocsserv_test::take_output_packets(server);
+			EXPECT_EQ(packets.size(), 1U);
+			if (packets.empty()) { continue; }
+			verifyHeader(packets.front(), SAU_MATOCS_QUERY_CHUNKS);
+			removeHeaderInPlace(packets.front());
+			uint64_t peerGeneration = 0;
+			std::vector<uint64_t> ids;
+			matocs::queryChunks::deserialize(packets.front(), peerGeneration, ids);
+			EXPECT_EQ(ids, std::vector<uint64_t>{chunkId});
+			if (generation != 0) { EXPECT_EQ(peerGeneration, generation); }
+			generation = peerGeneration;
+		}
+		return generation;
+	}
+
+	void reply(matocsserventry *server, uint64_t chunkId, uint64_t generation) {
+		auto packet = cstoma::queryChunks::build(
+		    generation, std::vector<uint64_t>{chunkId}, std::vector<ChunkWithVersionAndType>{},
+		    std::vector<ChunkWithType>{}, uint8_t{1});
+		removeHeaderInPlace(packet);
+		matocsserv_got_querychunks(server, packet);
+	}
+
+	void expectStillPending(uint64_t chunkId) {
+		// Joining the same attempt must not send another query to either peer.
+		EXPECT_TRUE(matocsserv_query_chunk_location(chunkId));
+		matocsserv_flush_chunk_queries();
+		EXPECT_TRUE(matocsserv_test::take_output_packets(first).empty());
+		EXPECT_TRUE(matocsserv_test::take_output_packets(second).empty());
+	}
+
+	matocsserventry *first = nullptr;
+	matocsserventry *second = nullptr;
+};
+
+}  // namespace
+
+TEST_F(MatocsservQueryAccountingTest, ZeroReplyCountRecoversAndAllowsTheSameChunkAgain) {
+	const auto generation = start(17);
+	matocsserv_test::clear_chunk_query_reply_count(17);
+	reply(first, 17, generation);
+	EXPECT_FALSE(matocsserv_is_killed(first));
+	EXPECT_FALSE(matocsserv_is_killed(second));
+
+	// Both peers must receive a fresh attempt, including the peer which never answered.
+	const auto nextGeneration = start(17);
+	EXPECT_NE(nextGeneration, generation);
+	reply(second, 17, generation);
+	expectStillPending(17);
+	reply(first, 17, nextGeneration);
+	reply(second, 17, nextGeneration);
+}
+
+TEST_F(MatocsservQueryAccountingTest, ZeroReplyCountLeavesOtherQueriesPending) {
+	const auto generation = start(17);
+	const auto otherGeneration = start(18);
+	matocsserv_test::clear_chunk_query_reply_count(17);
+	reply(first, 17, generation);
+
+	// Recovery is limited to chunk 17; neither a late nor duplicate reply can finish 18.
+	reply(second, 17, generation);
+	reply(first, 18, otherGeneration);
+	reply(first, 18, otherGeneration);
+	expectStillPending(18);
+	reply(second, 18, otherGeneration);
+	const auto nextGeneration = start(18);
+	EXPECT_NE(nextGeneration, otherGeneration);
+	reply(first, 18, nextGeneration);
+	reply(second, 18, nextGeneration);
+}
 
 TEST_F(MatocsservInventoryTest, PullSpaceKeepsDiscoveryOpenUntilEnd) {
 	auto *server = connect();
@@ -409,6 +506,26 @@ TEST_F(MatocsservRegistrationCreditTest, CreditDeliveryResumesAfterDisconnectAnd
 	EXPECT_EQ(credits(fresh), 0U);
 }
 
+TEST_F(MatocsservInventoryTest, LegacySpaceRemovesOnlyTheUnqueryableInventory) {
+	auto *legacy = connect(saunafsVersion(5, 12, 0));
+	auto *current = connect();
+	ChunkMutationPlan plan;
+	plan.chunkId = plan.targetChunkId = 17;
+	plan.chunkVersion = 3;
+	plan.targetVersion = 4;
+	ChunkMutationDiscovery discovery;
+	ASSERT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	discovery.complete = true;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+
+	space(legacy);
+	ASSERT_TRUE(matocsserv_has_incomplete_chunk_registration());
+	discovery.complete = true;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+	end(current);
+	EXPECT_FALSE(matocsserv_has_incomplete_chunk_registration());
+}
+
 TEST_F(MatocsservInventoryTest, DisconnectClearsUnfinishedInventories) {
 	connect(saunafsVersion(5, 12, 0));
 	connect();
@@ -416,6 +533,41 @@ TEST_F(MatocsservInventoryTest, DisconnectClearsUnfinishedInventories) {
 	EXPECT_TRUE(matocsserv_has_incomplete_chunk_registration());
 	disconnect(1);
 	EXPECT_FALSE(matocsserv_has_incomplete_chunk_registration());
+}
+
+TEST_F(MatocsservInventoryTest, UnansweredDiscoveryRemainsRefusedAfterLastPeerDisconnects) {
+	connect();
+	ChunkMutationPlan plan;
+	plan.chunkId = plan.targetChunkId = 17;
+	plan.chunkVersion = 3;
+	plan.targetVersion = 4;
+	ChunkMutationDiscovery discovery;
+	ASSERT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+
+	disconnect(0);
+	ASSERT_FALSE(matocsserv_has_incomplete_chunk_registration());
+	// Rechecking the same request must not turn its lost reply into confirmation.
+	for (unsigned attempt = 0; attempt < 2; ++attempt) {
+		EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery),
+		          SAUNAFS_ERROR_NOCHUNKSERVERS);
+	}
+	ChunkMutationDiscovery freshRequest;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, freshRequest), SAUNAFS_STATUS_OK);
+}
+
+TEST_F(MatocsservInventoryTest, UnansweredDiscoveryStillAllowsNewAllocation) {
+	connect();
+	ChunkMutationPlan plan;
+	plan.chunkId = plan.targetChunkId = 17;
+	plan.chunkVersion = 3;
+	plan.targetVersion = 4;
+	ChunkMutationDiscovery discovery;
+	ASSERT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	disconnect(0);
+
+	// The replay may find a different plan. A new allocation needs no inventory evidence.
+	plan.chunkId = 0;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
 }
 
 TEST_F(MatocsservInventoryTest, IdentityRegistrationDoesNotRequireAnInventory) {
@@ -429,4 +581,234 @@ TEST_F(MatocsservInventoryTest, RejectedHostDoesNotOpenDiscovery) {
 	auto *server = connect(kFirstECVersion - 1);
 	EXPECT_TRUE(matocsserv_is_killed(server));
 	EXPECT_FALSE(matocsserv_has_incomplete_chunk_registration());
+}
+
+namespace {
+
+class TwoCopiesFilesystemOperations : public FilesystemOperationsBase {
+public:
+	explicit TwoCopiesFilesystemOperations(unsigned copies = 2)
+	    : FilesystemOperationsBase(std::make_unique<FilesystemNodeOperationsBase>()),
+	      goal_("2") {
+		Goal::Slice slice{Goal::Slice::Type(Goal::Slice::Type::kStandard)};
+		slice[0][MediaLabel::kWildcard] = copies;
+		goal_.setSlice(slice);
+	}
+
+	const Goal &getGoalDefinition(uint8_t) const override { return goal_; }
+
+private:
+	Goal goal_;
+};
+
+/// Chunk 17 has one registered copy and a two-copy goal.
+class RepairDiscoveryTest : public MatocsservInventoryTest {
+protected:
+	void SetUp() override {
+		MatocsservInventoryTest::SetUp();
+		std::ofstream(configPath) << "OPERATIONS_DELAY_INIT = 0\nOPERATIONS_DELAY_DISCONNECT = 0\n";
+		ASSERT_EQ(cfg_load(configPath.c_str(), 0), 0);
+		eventloop_updatetime();
+		const uint32_t takeover = eventloop_time();
+		ASSERT_EQ(chunk_strinit(), 1);
+		// Repair starts in the first second after the master took over.
+		while (eventloop_time() <= takeover) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			eventloop_updatetime();
+		}
+		previousFilesystem = std::move(gFSOperations);
+		gFSOperations = std::make_unique<TwoCopiesFilesystemOperations>();
+		chunk_invalidate_goal_cache();
+		chunk_create_with_goal_counters(kChunkId, kVersion, {{1, 1}}, 0, 0);
+		holder = peer(true);
+		chunk_server_has_chunk(holder, kChunkId, kVersion, ChunkPartType());
+	}
+
+	void TearDown() override {
+		// Use production disconnect accounting for listed peers, including pending
+		// query targets and replication counters, before the next test reuses IDs.
+		for (std::size_t index = 0; index < connections.size(); ++index) { retirePeer(index); }
+		MatocsservInventoryTest::TearDown();
+		// Peers are gone, so any query still queued resolves without targets.
+		matocsserv_flush_chunk_queries();
+		chunk_unload();
+		chunk_invalidate_goal_cache();
+		gFSOperations = std::move(previousFilesystem);
+		cfg_term();
+		std::remove(configPath.c_str());
+	}
+
+	void retirePeer(std::size_t index) {
+		if (connections[index] == nullptr) { return; }
+		matocsserv_request_disconnect(std::exchange(connections[index], nullptr));
+		matocsserv_serve(std::vector<pollfd>(1));
+		csdb_remove_server(kAddress, static_cast<uint16_t>(21000 + index));
+	}
+
+	/// A pull-registering chunkserver that has reported its capacity.
+	matocsserventry *peer(bool inventoryComplete) {
+		auto *server = connect(kFirstVersionWithPullChunkRegistration, true);
+		auto packet = cstoma::registerSpace::build(1ULL << 30, 100ULL << 30, 0, 0, 0, 0);
+		removeHeaderInPlace(packet);
+		matocsserv_sau_register_space(server, packet);
+		if (inventoryComplete) { end(server); }
+		matocsserv_test::take_output_packets(server);
+		return server;
+	}
+
+	static std::vector<std::vector<uint8_t>> packetsOfType(matocsserventry *server,
+	                                                       PacketHeader::Type type) {
+		std::vector<std::vector<uint8_t>> matching;
+		for (auto &packet : matocsserv_test::take_output_packets(server)) {
+			PacketHeader header;
+			deserializePacketHeader(packet, header);
+			if (header.type == type) { matching.push_back(std::move(packet)); }
+		}
+		return matching;
+	}
+
+	static constexpr uint64_t kChunkId = 17;
+	static constexpr uint32_t kVersion = 1;
+	static constexpr uint16_t kServerCount = 3;
+	matocsserventry *holder = nullptr;
+	std::unique_ptr<IFilesystemOperations> previousFilesystem;
+	const std::string configPath = ::testing::TempDir() + "repair_discovery_test.cfg";
+};
+
+class LegacyMutationDiscoveryTest : public RepairDiscoveryTest {
+protected:
+	void SetUp() override {
+		RepairDiscoveryTest::SetUp();
+		secondHolder = peer(true);
+		legacy = connect(saunafsVersion(5, 12, 0), true);
+		ASSERT_EQ(chunk_replace_part_locations(
+		              kChunkId, kVersion, 0, 0,
+		              {{matocsserv_get_csdb(holder), {}}, {matocsserv_get_csdb(secondHolder), {}}},
+		              255, {{1, 1}}, true),
+		          SAUNAFS_STATUS_OK);
+	}
+	static ChunkMutationPlan mutationPlan() { return chunk_plan_modify(kChunkId, 0, 1, false, 0); }
+	matocsserventry *secondHolder = nullptr;
+	matocsserventry *legacy = nullptr;
+};
+
+class CountingTwoCopiesFilesystemOperations : public TwoCopiesFilesystemOperations {
+public:
+	const Goal &getGoalDefinition(uint8_t goal) const override {
+		++goalLookups;
+		return TwoCopiesFilesystemOperations::getGoalDefinition(goal);
+	}
+	mutable unsigned goalLookups = 0;
+};
+
+}  // namespace
+
+TEST_F(LegacyMutationDiscoveryTest, CompleteInventoriesSkipFullGoalEvaluation) {
+	space(legacy);
+	ASSERT_FALSE(matocsserv_has_incomplete_chunk_registration());
+	const auto plan = mutationPlan();
+	auto filesystem = std::make_unique<CountingTwoCopiesFilesystemOperations>();
+	auto *counter = filesystem.get();
+	gFSOperations = std::move(filesystem);
+	chunk_invalidate_goal_cache();
+	ChunkMutationDiscovery discovery;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+	EXPECT_EQ(counter->goalLookups, 0U);
+
+	// Positive control: the same uncached goal is evaluated once legacy recovery resumes.
+	connect(saunafsVersion(5, 12, 0), true);
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+	EXPECT_GT(counter->goalLookups, 0U);
+}
+
+TEST_F(LegacyMutationDiscoveryTest, ModernOnlyRegistrationSkipsFullGoalEvaluation) {
+	space(legacy);
+	peer(false);
+	const auto plan = mutationPlan();
+	auto filesystem = std::make_unique<CountingTwoCopiesFilesystemOperations>();
+	auto *counter = filesystem.get();
+	gFSOperations = std::move(filesystem);
+	chunk_invalidate_goal_cache();
+	ChunkMutationDiscovery discovery;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	EXPECT_EQ(counter->goalLookups, 0U);
+}
+
+TEST_F(LegacyMutationDiscoveryTest, FullGoalAllowsWritesAndTruncates) {
+	for (const auto &plan :
+	     {mutationPlan(), chunk_plan_truncate(kChunkId, 0, 1000, 1, false, false)}) {
+		ASSERT_EQ(plan.status, SAUNAFS_STATUS_OK);
+		ChunkMutationDiscovery discovery;
+		EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+		EXPECT_EQ(discovery.chunkId, 0U);
+	}
+}
+
+TEST_F(LegacyMutationDiscoveryTest, UnderGoalStillRefusesEvenWithQueryableConfirmation) {
+	chunk_lost(secondHolder, kChunkId, {});
+	const auto plan = mutationPlan();
+	ASSERT_EQ(plan.status, SAUNAFS_STATUS_OK);
+	ChunkMutationDiscovery discovery{kChunkId, kVersion,
+	                                 matocsserv_get_chunk_query_connection_generation(), true};
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	EXPECT_FALSE(discovery.complete);
+	space(legacy);
+	ChunkMutationDiscovery retry;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, retry), SAUNAFS_STATUS_OK);
+}
+
+TEST_F(LegacyMutationDiscoveryTest, MixedPeersStillRequireQueryableConfirmation) {
+	peer(false);
+	const auto plan = mutationPlan();
+	ChunkMutationDiscovery discovery;
+	ASSERT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	// An unready/busy reply or a timeout leaves this attempt unconfirmed.
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	discovery.complete = true;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+	EXPECT_TRUE(matocsserv_has_incomplete_chunk_registration());
+
+	// A newly joined peer invalidates that evidence even though the full goal remains.
+	peer(false);
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+}
+
+TEST_F(LegacyMutationDiscoveryTest, DisconnectDoesNotTurnAnUnansweredAttemptIntoPermission) {
+	peer(false);
+	const auto plan = mutationPlan();
+	ChunkMutationDiscovery discovery;
+	ASSERT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	retirePeer(connections.size() - 1);
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	ChunkMutationDiscovery retry;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, retry), SAUNAFS_STATUS_OK);
+}
+
+TEST_F(LegacyMutationDiscoveryTest, LateOldCopyIsInvalidAndScheduledForDeletion) {
+	const auto plan = mutationPlan();
+	ChunkMutationDiscovery discovery;
+	ASSERT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+	uint8_t operation = 0;
+	ASSERT_TRUE(chunk_apply_mutation_plan(plan, operation));
+	for (auto *server : {holder, secondHolder}) {
+		chunk_got_setversion_status(server, kChunkId, {}, SAUNAFS_STATUS_OK);
+	}
+
+	// This extra legacy replica was not one of the goal's two write destinations.
+	chunk_server_has_chunk(legacy, kChunkId, kVersion, {});
+	ChunkPartState stale;
+	ASSERT_TRUE(chunk_get_part_state(legacy, kChunkId, {}, stale));
+	EXPECT_EQ(stale.chunkVersion, kVersion + 1);
+	EXPECT_EQ(stale.partVersion, kVersion);
+	EXPECT_FALSE(stale.valid);
+	for (auto *server : {holder, secondHolder}) {
+		ChunkPartState current;
+		ASSERT_TRUE(chunk_get_part_state(server, kChunkId, {}, current));
+		EXPECT_TRUE(current.valid);
+		EXPECT_EQ(current.partVersion, kVersion + 1);
+	}
+	chunk_test_plan_jobs(kChunkId, kServerCount);
+	EXPECT_EQ(packetsOfType(legacy, SAU_MATOCS_DELETE_CHUNK).size(), 1U);
+	chunk_got_delete_status(legacy, kChunkId, {}, SAUNAFS_STATUS_OK);
+	EXPECT_FALSE(chunk_get_part_state(legacy, kChunkId, {}, stale));
 }
