@@ -1474,6 +1474,46 @@ static ChunkPart *chunk_planned_live_part(Chunk *chunk, const ChunkMutationPlan:
 	return part == chunk->parts.end() ? nullptr : &*part;
 }
 
+bool chunk_mutation_has_full_goal(const ChunkMutationPlan &plan) {
+	const bool clientAssistedTruncate = plan.status == SAUNAFS_ERROR_NOTPOSSIBLE;
+	const bool versionMove = plan.status == SAUNAFS_STATUS_OK &&
+	                         plan.targetChunkId == plan.chunkId &&
+	                         plan.targetVersion > plan.chunkVersion;
+	if ((!versionMove && !clientAssistedTruncate) || plan.chunkId == 0 ||
+	    gChunksMetadata == nullptr) {
+		return false;
+	}
+	Chunk *chunk = chunk_find(plan.chunkId);
+	if (chunk == nullptr || chunk->version != plan.chunkVersion) { return false; }
+
+	const Goal goal = chunk->getGoal();
+	if (goal.size() == 0) { return false; }
+
+	ChunkCopiesCalculator calculator(goal);
+	flat_set<uint16_t, small_vector<uint16_t, 64>> servers;
+	flat_set<uint32_t, small_vector<uint32_t, 64>> addresses;
+
+	// An initial parity truncate returns before selecting destinations. Its write
+	// start will address the current valid parts; committed plans use only their own.
+	const auto parts = clientAssistedTruncate ? chunk_valid_parts(chunk) : plan.parts;
+	for (const auto &planned : parts) {
+		const auto *part = chunk_planned_live_part(chunk, planned);
+		if (part == nullptr || part->version != plan.chunkVersion || part->is_busy()) { continue; }
+		auto *server = chunk_planned_part_server(planned);
+		if (matocsserv_is_killed(server)) { continue; }
+		// Conservatively defer co-located layouts, even if extra parts could supply
+		// another placement. A part count alone cannot establish independent redundancy.
+		if (!servers.insert(planned.csid).second ||
+		    (gAvoidSameIpChunkservers && !addresses.insert(planned.ip).second)) {
+			return false;
+		}
+		calculator.addPart(part->type, csdb_find(part->csid)->label);
+	}
+
+	chunk_optimize_copies(calculator);
+	return calculator.countPartsToRecover() == 0;
+}
+
 /// Copies omitted from a deferred version move keep their old version, so they must no longer
 /// count as valid write destinations or enter a later emergency bump.
 static void chunk_invalidate_stale_parts(Chunk *chunk) {
@@ -2086,14 +2126,18 @@ bool chunk_apply_mutation_plan(const ChunkMutationPlan &plan, uint8_t &operation
 /// target chunk ID to the caller in case of modification.
 /// @param minServerVersion The minimum server version required for the chunk creation, used to
 /// check if the operation can be performed in case of creation.
+/// @param beforeMutation Optional plan check, also called for failed plans. A non-OK
+///        result refuses a valid plan before registry changes or chunkserver commands.
 /// @return The status of the operation.
 uint8_t chunk_multi_modify(uint64_t currentChunkId, uint32_t *lockid, uint8_t goal,
                            bool quotaExceeded, uint8_t *operation, uint64_t *targetChunkId,
-                           uint32_t minServerVersion = 0) {
+                           uint32_t minServerVersion, const ChunkMutationCheck &beforeMutation) {
 	const auto plan =
 	    chunk_plan_modify(currentChunkId, *lockid, goal, quotaExceeded, minServerVersion);
 	if (plan.targetChunkId != 0) { *targetChunkId = plan.targetChunkId; }
+	const auto checked = beforeMutation ? beforeMutation(plan) : uint8_t{SAUNAFS_STATUS_OK};
 	if (plan.status != SAUNAFS_STATUS_OK) { return plan.status; }
+	if (checked != SAUNAFS_STATUS_OK) { return checked; }
 
 	assert(chunk_mutation_plan_current(plan));
 	chunk_run_mutation_plan(plan, *operation);
@@ -2118,14 +2162,18 @@ uint8_t chunk_multi_modify(uint64_t currentChunkId, uint32_t *lockid, uint8_t go
 /// performed.
 /// @param targetChunkId Pointer to the target chunk ID after truncation, used to transmit the
 /// target chunk ID to the caller in case of truncation.
+/// @param beforeMutation Optional plan check, also called for failed plans. A non-OK
+///        result refuses a valid plan before registry changes or chunkserver commands.
 /// @return The status of the operation.
 uint8_t chunk_multi_truncate(uint64_t currentChunkId, uint32_t lockid, uint32_t length,
                              uint8_t goal, bool denyTruncatingParityParts, bool quotaExceeded,
-                             uint64_t *targetChunkId) {
+                             uint64_t *targetChunkId, const ChunkMutationCheck &beforeMutation) {
 	const auto plan = chunk_plan_truncate(currentChunkId, lockid, length, goal,
 	                                      denyTruncatingParityParts, quotaExceeded);
 	if (plan.targetChunkId != 0) { *targetChunkId = plan.targetChunkId; }
+	const auto checked = beforeMutation ? beforeMutation(plan) : uint8_t{SAUNAFS_STATUS_OK};
 	if (plan.status != SAUNAFS_STATUS_OK) { return plan.status; }
+	if (checked != SAUNAFS_STATUS_OK) { return checked; }
 
 	uint8_t operation = Chunk::NONE;
 	assert(chunk_mutation_plan_current(plan));
@@ -4019,6 +4067,12 @@ void chunk_set_maintenance_enabled(bool enabled) { gChunkMaintenanceEnabled = en
 void chunk_test_sweep_bucket(uint64_t chunkid) {
 	ChunkWorker worker;
 	worker.sweepBucket(chunkHashPos(chunkid));
+}
+
+void chunk_test_plan_jobs(uint64_t chunkid, uint16_t serverCount) {
+	ChunkWorker worker;
+	worker.doEverySecondTasks();
+	if (Chunk *c = chunk_find(chunkid)) { worker.doChunkJobs(c, serverCount); }
 }
 
 void chunk_jobs_main(void) {

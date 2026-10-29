@@ -82,6 +82,8 @@ bool chunk_needs_version_increase(uint64_t chunkid);
 /// For tests only: the chunk loop's sweep of the bucket of @p chunkid, run at once by a worker of
 /// its own. It erases from a bucket the loop's own worker may stand in, so nothing else calls it.
 void chunk_test_sweep_bucket(uint64_t chunkid);
+/// For tests only: background maintenance planning of one chunk by a worker of its own.
+void chunk_test_plan_jobs(uint64_t chunkid, uint16_t serverCount);
 
 /// Marks a cached chunk as owing a version increase without changing its parts or lock.
 /// For a backend restoring the requirement on re-entry; an unknown chunk is ignored.
@@ -251,6 +253,12 @@ struct ChunkMutationPlan {
 	std::vector<Part> parts;
 };
 
+/// Whether current mutation destinations satisfy the chunk's full effective goal,
+/// including labels and independent placement. Also checks initial EC truncate admission.
+/// @param plan Proposed version change or client-assisted truncate, before any mutation.
+/// @return True only if usable destinations fulfill the goal; co-located layouts are refused.
+bool chunk_mutation_has_full_goal(const ChunkMutationPlan &plan);
+
 /// Decides a write start on @p ochunkid (0 creates a chunk) as chunk_multi_modify would.
 ChunkMutationPlan chunk_plan_modify(uint64_t ochunkid, uint32_t lockid, uint8_t goal,
                                     bool quota_exceeded, uint32_t min_server_version);
@@ -270,10 +278,16 @@ void chunk_report_failed_operation(uint64_t chunkid, uint8_t operation);
 /// made, which only an apply deferred past a KV commit can see.
 bool chunk_apply_mutation_plan(const ChunkMutationPlan &plan, uint8_t &operation);
 
+/// Observes each plan without changing the registry. Returns OK to continue or an error
+/// to veto a valid plan before mutation; a failed plan retains its original error.
+using ChunkMutationCheck = std::function<uint8_t(const ChunkMutationPlan &)>;
+
 uint8_t chunk_multi_modify(uint64_t ochunkid, uint32_t *lockid, uint8_t goal, bool quota_exceeded,
-                           uint8_t *opflag, uint64_t *nchunkid, uint32_t min_server_version);
-uint8_t chunk_multi_truncate(uint64_t ochunkid, uint32_t lockid, uint32_t length,
-		uint8_t goal, bool denyTruncatingParityParts, bool quota_exceeded, uint64_t *nchunkid);
+                           uint8_t *opflag, uint64_t *nchunkid, uint32_t min_server_version,
+                           const ChunkMutationCheck &beforeMutation = {});
+uint8_t chunk_multi_truncate(uint64_t ochunkid, uint32_t lockid, uint32_t length, uint8_t goal,
+                             bool denyTruncatingParityParts, bool quota_exceeded,
+                             uint64_t *nchunkid, const ChunkMutationCheck &beforeMutation = {});
 void chunk_stats(uint32_t *del,uint32_t *repl);
 uint32_t get_chunk_info_serialized_size();
 void chunk_store_info(uint8_t *buff);
