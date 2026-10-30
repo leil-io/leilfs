@@ -36,6 +36,7 @@
 #include "master/filesystem_operations.h"
 #include "master/matoclserv.h"
 #include "master/matoclserv_sessions.h"
+#include "master/metadata_backend_common.h"
 #include "master/session_manager.h"
 #include "protocol/cltoma.h"
 #include "protocol/packet.h"
@@ -403,11 +404,11 @@ TEST_F(MatoclSessionReleaseTest, RetirementWriteFailureDefersEveryFileRelease) {
 	std::filesystem::current_path(temporary.name());
 	useFileManager();
 	addExpiredSession(7, 10);
-	std::filesystem::create_directory("sessions.sfs.tmp");
+	std::filesystem::create_directory(kSessionsTmpFilename);
 	matocl_session_check();
 	EXPECT_EQ(runReleaseSteps(), 0U);
 	EXPECT_TRUE(filesystem_->releases.empty());
-	std::filesystem::remove("sessions.sfs.tmp");
+	std::filesystem::remove(kSessionsTmpFilename);
 	matocl_session_check();
 	EXPECT_EQ(runReleaseSteps(), 1U);
 	EXPECT_EQ(filesystem_->releases, releasesOf(7, 10));
