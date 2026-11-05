@@ -224,7 +224,7 @@ def main():
                             metrics["last_release_ms"] = elapsed
                             continue
 
-                    # Replies list queried IDs first, followed by the found part records.
+                    # Preserve the full reply, including its unresolved busy parts.
                     if kind == QUERY_RESPONSE:
                         queried, found = query_reply_parts(payload)
 
