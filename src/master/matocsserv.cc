@@ -39,6 +39,7 @@
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common/counting_sort.h"
@@ -1000,6 +1001,9 @@ void matocsserv_got_querychunks(matocsserventry *eptr, const std::vector<uint8_t
 	// Identity backends validate and publish their own query evidence.
 	if (gChunkOperations->requestsChunkserverIdentity()) { return; }
 
+	std::unordered_set<uint64_t> busyIds;
+	for (const auto &chunk : busy) { busyIds.insert(chunk.id); }
+
 	// Acknowledge only found parts; outstanding-ID removal scans at most 128 entries.
 	for (const auto &chunk : found) {
 		auto refreshIter = eptr->diskStateRefreshes.find(chunk.id);
@@ -1032,9 +1036,7 @@ void matocsserv_got_querychunks(matocsserventry *eptr, const std::vector<uint8_t
 			continue;
 		}
 		auto &query = queryIter->second;
-		query.incomplete |= discoveryReady == 0 ||
-		                    std::any_of(busy.begin(), busy.end(),
-		                                [chunkId](const auto &part) { return part.id == chunkId; });
+		query.incomplete |= discoveryReady == 0 || busyIds.contains(chunkId);
 		if (query.outstandingReplies > 0) { --query.outstandingReplies; }
 		if (query.outstandingReplies == 0) {
 			matocsserv_resolve_chunk_query(chunkId, !query.incomplete);
