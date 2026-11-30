@@ -56,6 +56,10 @@ public:
 	void atomicMax(const kv::Key & /*key*/, const kv::Value & /*value*/) override {
 		++mutationCount_;
 	}
+	void setVersionstampedValue(const kv::Key & /*key*/, const kv::Value & /*value*/,
+	                            uint32_t /*versionstampOffset*/) override {
+		++mutationCount_;
+	}
 	void remove(const kv::Key & /*key*/) override { ++mutationCount_; }
 	void removeRange(const kv::Key & /*start*/, const kv::Key & /*end*/) override {
 		++mutationCount_;

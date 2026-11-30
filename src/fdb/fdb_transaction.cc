@@ -71,6 +71,12 @@ void FDBTransaction::atomicMax(const kv::Key &key, const kv::Value &value) {
 	mutationCount_++;
 }
 
+void FDBTransaction::setVersionstampedValue(const kv::Key &key, const kv::Value &value,
+                                            uint32_t versionstampOffset) {
+	tr_.setVersionstampedValue(key, value, versionstampOffset);
+	mutationCount_++;
+}
+
 void FDBTransaction::remove(const kv::Key &key) {
 	tr_.remove(key);
 	mutationCount_++;

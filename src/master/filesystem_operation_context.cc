@@ -52,6 +52,7 @@ FilesystemOperationContext &FilesystemOperationContext::operator=(
 	deferredChangelogEntries_ = std::move(other.deferredChangelogEntries_);
 	groupCommitBatch_ = other.groupCommitBatch_;
 	commitConfirmed_ = other.commitConfirmed_;
+	versionstampedKeys_ = std::move(other.versionstampedKeys_);
 	transactionEffects_ = std::move(other.transactionEffects_);
 	transactionEffectsFinished_ = other.transactionEffectsFinished_;
 

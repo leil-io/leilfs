@@ -119,6 +119,10 @@ public:
 	/// @see kv::IReadWriteTransaction::atomicMax.
 	void atomicMax(const kv::Key &key, const kv::Value &value) override;
 
+	/// @see kv::IReadWriteTransaction::setVersionstampedValue
+	void setVersionstampedValue(const kv::Key &key, const kv::Value &value,
+	                            uint32_t versionstampOffset) override;
+
 	/// Removes a key from the database.
 	/// @param key The key to remove.
 	void remove(const kv::Key &key) override;

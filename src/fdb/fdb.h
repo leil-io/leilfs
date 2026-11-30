@@ -397,6 +397,12 @@ public:
 	/// @param value The candidate value (fixed-width little-endian).
 	void atomicMax(const kv::Key &key, const kv::Value &value);
 
+	/// Writes a value whose placeholder FoundationDB replaces with the commit's versionstamp
+	/// (its SET_VERSIONSTAMPED_VALUE mutation).
+	/// @see kv::IReadWriteTransaction::setVersionstampedValue
+	void setVersionstampedValue(const kv::Key &key, const kv::Value &value,
+	                            uint32_t versionstampOffset);
+
 	/// Removes a key from the database.
 	/// @param key The key to remove.
 	void remove(const kv::Key &key);
