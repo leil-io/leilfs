@@ -478,6 +478,26 @@ void Transaction::atomicMax(const kv::Key &key, const kv::Value &value) {
 	                          static_cast<int>(value.size()), FDB_MUTATION_TYPE_MAX);
 }
 
+void Transaction::setVersionstampedValue(const kv::Key &key, const kv::Value &value,
+                                         uint32_t versionstampOffset) {
+	requireActive("setVersionstampedValue");
+
+	constexpr size_t kVersionstampSize = 10;
+	if (versionstampOffset > value.size() ||
+	    value.size() - versionstampOffset < kVersionstampSize) {
+		throw std::invalid_argument("versionstamp placeholder does not fit in the value");
+	}
+
+	// FoundationDB reads the placeholder offset from the last 4 bytes of the operand.
+	kv::Value operand(value);
+	for (size_t byte = 0; byte < sizeof(versionstampOffset); ++byte) {
+		operand.push_back(static_cast<uint8_t>(versionstampOffset >> (8 * byte)));
+	}
+	fdb_transaction_atomic_op(tr_.get(), key.data(), static_cast<int>(key.size()), operand.data(),
+	                          static_cast<int>(operand.size()),
+	                          FDB_MUTATION_TYPE_SET_VERSIONSTAMPED_VALUE);
+}
+
 void Transaction::remove(const kv::Key &key) {
 	requireActive("remove");
 

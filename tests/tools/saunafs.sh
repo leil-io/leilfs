@@ -515,6 +515,8 @@ create_sfsmds_cfg_() {
 	# The default listen host is the wildcard, which is not a dialable address; without a
 	# concrete address to advertise in the cluster registry, an MDS refuses to start.
 	echo "MDS_ADVERTISE_HOST = 127.0.0.1"
+	# Test-only: every answer from an MDS's saved directory rows is read from FDB again.
+	echo "MDS_DEBUG_CHECK_DIRECTORY_ROWS = 1"
 }
 
 create_sfsmaster_shadow_cfg_() {

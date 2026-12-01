@@ -20,6 +20,7 @@
 
 #include "common/platform.h"
 
+#include <algorithm>
 #include <cassert>
 #include <map>
 #include <memory>
@@ -204,6 +205,17 @@ public:
 	/// Records that the transaction committed so the destructor catches an undrained buffer.
 	void confirmCommitted() const { commitConfirmed_ = true; }
 
+	/// Records that this attempt wrote a versionstamped value to @p key (see
+	/// kv::IReadWriteTransaction::setVersionstampedValue). Such a value is unknown until the
+	/// commit, so @p key must not be read again in this attempt. Attempt-scoped like
+	/// nodeArena(): a replay starts with a new context.
+	void markVersionstampWritten(const kv::Key &key) const { versionstampedKeys_.push_back(key); }
+
+	/// Returns true when this attempt wrote a versionstamped value to @p key.
+	bool versionstampWritten(const kv::Key &key) const {
+		return std::ranges::find(versionstampedKeys_, key) != versionstampedKeys_.end();
+	}
+
 	/// Marks this context as the shared transaction of a client group-commit batch.
 	/// Batch bodies stage in-memory-derived blind writes long before the batch's
 	/// asynchronous commit is submitted; those writes must be conflict-checked (see
@@ -242,6 +254,9 @@ private:
 
 	/// See confirmCommitted(); mutable like the entry buffer it guards.
 	mutable bool commitConfirmed_ = false;
+
+	/// See markVersionstampWritten(); mutable like nodeArena_.
+	mutable std::vector<kv::Key> versionstampedKeys_;
 
 	/// Type-erased backend effects whose lifetime is tied to the transaction.
 	mutable std::unique_ptr<FilesystemTransactionEffects> transactionEffects_;

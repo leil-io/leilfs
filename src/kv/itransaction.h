@@ -174,6 +174,19 @@ public:
 	/// @param value The candidate value (fixed-width little-endian).
 	virtual void atomicMax(const Key &key, const Value &value) = 0;
 
+	/// Writes @p value with its 10 bytes at @p versionstampOffset replaced, at commit, by the
+	/// commit's versionstamp: the commit version (8 bytes, big-endian) followed by the order of
+	/// this transaction within that version (2 bytes). Versionstamps are unique and grow with
+	/// commit order, so readers can compare them to see whether a key was written again.
+	/// Conflict-free: it performs no read. The key cannot be read in this transaction
+	/// afterwards, since its value exists only after the commit.
+	/// @param key The key to write.
+	/// @param value The value, with 10 placeholder bytes at @p versionstampOffset.
+	/// @param versionstampOffset Offset of the placeholder within @p value.
+	/// @throws std::invalid_argument if fewer than 10 bytes follow @p versionstampOffset.
+	virtual void setVersionstampedValue(const Key &key, const Value &value,
+	                                    uint32_t versionstampOffset) = 0;
+
 	/// Removes a key from the database.
 	/// @param key The key to remove.
 	virtual void remove(const Key &key) = 0;
@@ -214,8 +227,8 @@ public:
 	/// Returns the committed version of the transaction, if available.
 	virtual std::optional<int64_t> getCommittedVersion() const = 0;
 
-	/// Number of buffered mutations (set / atomicAdd / atomicMax / remove /
-	/// removeRange calls) issued on this transaction so far. Lets a shared-transaction
+	/// Number of buffered mutations (set / atomicAdd / atomicMax / setVersionstampedValue /
+	/// remove / removeRange calls) issued on this transaction so far. Lets a shared-transaction
 	/// owner (group commit) detect whether a failed op body already wrote, poisoning
 	/// the shared transaction (it must be rebuilt), or failed clean (no rebuild needed).
 	virtual uint64_t mutationCount() const = 0;

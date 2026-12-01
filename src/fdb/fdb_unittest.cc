@@ -1250,6 +1250,39 @@ constexpr fdb_error_t kTransactionTooLarge = 2101;  // non-retryable
 
 }  // namespace
 
+// A versionstamped value holds the commit version where its placeholder was, and a
+// placeholder that does not fit is refused before anything is written.
+TEST_F(FDBKVEngineTest, SetVersionstampedValueStoresCommitVersion) {
+	const auto key = kv::toBytes("fdb_unittest_versionstamped_value");
+	const kv::Value value{'a', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'b'};  // placeholder at offset 1
+	fdb::FDBTransaction writer(fdbDB.get());
+	EXPECT_THROW(writer.setVersionstampedValue(key, value, 3), std::invalid_argument);
+	EXPECT_THROW(writer.setVersionstampedValue(key, value, static_cast<uint32_t>(value.size() + 1)),
+	             std::invalid_argument);
+	EXPECT_EQ(writer.mutationCount(), 0U);
+
+	writer.setVersionstampedValue(key, value, 1);
+	EXPECT_EQ(writer.mutationCount(), 1U);
+	ASSERT_TRUE(writer.commit());
+	const auto committedVersion = writer.getCommittedVersion();
+	ASSERT_TRUE(committedVersion.has_value());
+
+	const auto stored = kvEngine->createReadOnlyTransaction()->get(key);
+	ASSERT_TRUE(stored.has_value());
+	ASSERT_EQ(stored->size(), value.size());
+	EXPECT_EQ(stored->front(), 'a');
+	EXPECT_EQ(stored->back(), 'b');
+	uint64_t storedVersion = 0;
+	for (size_t byte = 1; byte <= sizeof(storedVersion); ++byte) {
+		storedVersion = (storedVersion << 8) | (*stored)[byte];
+	}
+	EXPECT_EQ(storedVersion, static_cast<uint64_t>(*committedVersion));
+
+	auto cleanup = kvEngine->createReadWriteTransaction();
+	cleanup->remove(key);
+	EXPECT_TRUE(cleanup->commit());
+}
+
 TEST_F(FDBKVEngineTest, FaultInjectionRetryableAsyncReadThrows) {
 	fdb::Transaction transaction(fdbDB.get());
 	ASSERT_TRUE(transaction);

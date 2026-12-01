@@ -72,6 +72,7 @@ public:
 	void set(const kv::Key &, const kv::Value &) override {}
 	void atomicAdd(const kv::Key &, const kv::Value &) override {}
 	void atomicMax(const kv::Key &, const kv::Value &) override {}
+	void setVersionstampedValue(const kv::Key &, const kv::Value &, uint32_t) override {}
 	void remove(const kv::Key &) override {}
 	void removeRange(const kv::Key &, const kv::Key &) override {}
 	void addReadConflictKey(const kv::Key &) override {}
