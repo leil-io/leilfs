@@ -20,20 +20,21 @@
 
 #include "common/platform.h"
 
-#include "master/changelog.h"
-
+#include <charconv>
+#include <cstdio>
 #include <fcntl.h>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <syslog.h>
 #include <unistd.h>
-#include <cstdio>
 
 #include "common/cwrap.h"
 #include "common/event_loop.h"
 #include "common/exceptions.h"
 #include "common/rotate_files.h"
 #include "config/cfg.h"
+#include "master/changelog.h"
 #include "master/metadata_backend_common.h"
 #include "slogger/slogger.h"
 
@@ -160,45 +161,50 @@ uint64_t changelogGetFirstLogVersion(const std::string &fname) {
 }
 
 uint64_t changelogGetLastLogVersion(const std::string &fname) {
-	struct stat st;
-
-	FileDescriptor fd(open(fname.c_str(), O_RDONLY));
+	const FileDescriptor fd(open(fname.c_str(), O_RDONLY));
 	if (fd.get() < 0) {
 		throw FilesystemException("open " + fname + " failed: " + errorString(errno));
 	}
 
-	::fstat(fd.get(), &st);
+	struct stat st;
+	if (::fstat(fd.get(), &st) == -1) {
+		throw FilesystemException("fstat " + fname + " failed: " + errorString(errno));
+	}
 
-	size_t fileSize = st.st_size;
+	const size_t fileSize = st.st_size;
 	if (fileSize == 0) { return 0; }
 
-	const char *fileContent =
-	    (const char *)mmap(NULL, fileSize, PROT_READ, MAP_PRIVATE, fd.get(), 0);
-	if (fileContent == MAP_FAILED) {
+	void *mapping = mmap(nullptr, fileSize, PROT_READ, MAP_PRIVATE, fd.get(), 0);
+	if (mapping == MAP_FAILED) {
 		throw FilesystemException("mmap(" + fname + ") failed: " + errorString(errno));
 	}
-	uint64_t lastLogVersion = 0;
+	const char *const fileContent = static_cast<const char *>(mapping);
+	const std::string_view contents(fileContent, fileSize);
+
 	// first LF is (should be) the last byte of the file
-	if (fileSize == 0 || fileContent[fileSize - 1] != '\n') {
+	if (contents.back() != '\n') {
+		::munmap(mapping, fileSize);
 		throw ParseException("truncated changelog " + fname +
 		                     " (no LF at the end of the last line)");
-	} else {
-		size_t pos = fileSize - 1;
-		while (pos > 0) {
-			--pos;
-			if (fileContent[pos] == '\n') { break; }
-		}
-		char *endPtr = NULL;
-		lastLogVersion = strtoull(fileContent + pos, &endPtr, 10);
-		if (*endPtr != ':') {
-			throw ParseException("malformed changelog " + fname +
-			                     " (expected colon after change number)");
-		}
 	}
-	if (munmap((void *)fileContent, fileSize)) {
+
+	const auto completeLines = contents.substr(0, contents.size() - 1);
+	const auto newLine = completeLines.find_last_of('\n');
+	const auto startPoint = newLine == std::string_view::npos ? 0 : newLine + 1;
+	const auto lastLine = completeLines.substr(startPoint);
+
+	uint64_t version{};
+	const auto [end, error] = std::from_chars(lastLine.begin(), lastLine.end(), version);
+	if (error != std::errc{} || end == lastLine.end() || *end != ':') {
+		::munmap(mapping, fileSize);
+		throw ParseException("malformed changelog " + fname +
+		                     " (expected colon after change number)");
+	}
+
+	if (::munmap(mapping, fileSize) != 0) {
 		safs_pretty_errlog(LOG_WARNING, "munmap(%s) failed", fname.c_str());
 	}
-	return lastLogVersion;
+	return version;
 }
 
 #else  // #ifndef METALOGGER
