@@ -43,6 +43,7 @@
 void matocsserv_sau_register_host(matocsserventry *, const std::vector<uint8_t> &);
 void matocsserv_sau_register_space(matocsserventry *, const std::vector<uint8_t> &);
 void matocsserv_sau_register_chunks_end(matocsserventry *, const std::vector<uint8_t> &);
+void matocsserv_flush_chunk_queries();
 
 // A chunkserver drops the connection on any packet larger than
 // kMaxMasterToChunkserverPacketSize, so the master must never build a
@@ -231,9 +232,10 @@ protected:
 		gClusterId = std::move(previousClusterId);
 	}
 
-	matocsserventry *connect(uint32_t version = kFirstVersionWithPullChunkRegistration) {
+	matocsserventry *connect(uint32_t version = kFirstVersionWithPullChunkRegistration,
+	                         bool listed = false) {
 		const auto port = static_cast<uint16_t>(21000 + connections.size());
-		auto *server = matocsserv_test_connection(nullptr, kAddress, port, version);
+		auto *server = matocsserv_test_connection(nullptr, kAddress, port, version, listed);
 		connections.push_back(server);
 		auto packet = cstoma::registerHost::build(kAddress, port, 60000, version, gClusterId);
 		removeHeaderInPlace(packet);
@@ -265,7 +267,91 @@ protected:
 	std::vector<matocsserventry *> connections;
 };
 
+class MatocsservQueryAccountingTest : public MatocsservInventoryTest {
+protected:
+	void SetUp() override {
+		MatocsservInventoryTest::SetUp();
+		first = connect(kFirstVersionWithPullChunkRegistration, true);
+		second = connect(kFirstVersionWithPullChunkRegistration, true);
+		matocsserv_test::take_output_packets(first);
+		matocsserv_test::take_output_packets(second);
+	}
+
+	uint64_t start(uint64_t chunkId) {
+		EXPECT_TRUE(matocsserv_query_chunk_location(chunkId));
+		matocsserv_flush_chunk_queries();
+		uint64_t generation = 0;
+		for (auto *server : {first, second}) {
+			auto packets = matocsserv_test::take_output_packets(server);
+			EXPECT_EQ(packets.size(), 1U);
+			if (packets.empty()) { continue; }
+			verifyHeader(packets.front(), SAU_MATOCS_QUERY_CHUNKS);
+			removeHeaderInPlace(packets.front());
+			uint64_t peerGeneration = 0;
+			std::vector<uint64_t> ids;
+			matocs::queryChunks::deserialize(packets.front(), peerGeneration, ids);
+			EXPECT_EQ(ids, std::vector<uint64_t>{chunkId});
+			if (generation != 0) { EXPECT_EQ(peerGeneration, generation); }
+			generation = peerGeneration;
+		}
+		return generation;
+	}
+
+	void reply(matocsserventry *server, uint64_t chunkId, uint64_t generation) {
+		auto packet = cstoma::queryChunks::build(
+		    generation, std::vector<uint64_t>{chunkId}, std::vector<ChunkWithVersionAndType>{},
+		    std::vector<ChunkWithType>{}, uint8_t{1});
+		removeHeaderInPlace(packet);
+		matocsserv_got_querychunks(server, packet);
+	}
+
+	void expectStillPending(uint64_t chunkId) {
+		// Joining the same attempt must not send another query to either peer.
+		EXPECT_TRUE(matocsserv_query_chunk_location(chunkId));
+		matocsserv_flush_chunk_queries();
+		EXPECT_TRUE(matocsserv_test::take_output_packets(first).empty());
+		EXPECT_TRUE(matocsserv_test::take_output_packets(second).empty());
+	}
+
+	matocsserventry *first = nullptr;
+	matocsserventry *second = nullptr;
+};
+
 }  // namespace
+
+TEST_F(MatocsservQueryAccountingTest, ZeroReplyCountRecoversAndAllowsTheSameChunkAgain) {
+	const auto generation = start(17);
+	matocsserv_test::clear_chunk_query_reply_count(17);
+	reply(first, 17, generation);
+	EXPECT_FALSE(matocsserv_is_killed(first));
+	EXPECT_FALSE(matocsserv_is_killed(second));
+
+	// Both peers must receive a fresh attempt, including the peer which never answered.
+	const auto nextGeneration = start(17);
+	EXPECT_NE(nextGeneration, generation);
+	reply(second, 17, generation);
+	expectStillPending(17);
+	reply(first, 17, nextGeneration);
+	reply(second, 17, nextGeneration);
+}
+
+TEST_F(MatocsservQueryAccountingTest, ZeroReplyCountLeavesOtherQueriesPending) {
+	const auto generation = start(17);
+	const auto otherGeneration = start(18);
+	matocsserv_test::clear_chunk_query_reply_count(17);
+	reply(first, 17, generation);
+
+	// Recovery is limited to chunk 17; neither a late nor duplicate reply can finish 18.
+	reply(second, 17, generation);
+	reply(first, 18, otherGeneration);
+	reply(first, 18, otherGeneration);
+	expectStillPending(18);
+	reply(second, 18, otherGeneration);
+	const auto nextGeneration = start(18);
+	EXPECT_NE(nextGeneration, otherGeneration);
+	reply(first, 18, nextGeneration);
+	reply(second, 18, nextGeneration);
+}
 
 TEST_F(MatocsservInventoryTest, PullSpaceKeepsDiscoveryOpenUntilEnd) {
 	auto *server = connect();
@@ -308,6 +394,41 @@ TEST_F(MatocsservInventoryTest, DisconnectClearsUnfinishedInventories) {
 	EXPECT_TRUE(matocsserv_has_incomplete_chunk_registration());
 	disconnect(1);
 	EXPECT_FALSE(matocsserv_has_incomplete_chunk_registration());
+}
+
+TEST_F(MatocsservInventoryTest, UnansweredDiscoveryRemainsRefusedAfterLastPeerDisconnects) {
+	connect();
+	ChunkMutationPlan plan;
+	plan.chunkId = plan.targetChunkId = 17;
+	plan.chunkVersion = 3;
+	plan.targetVersion = 4;
+	ChunkMutationDiscovery discovery;
+	ASSERT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+
+	disconnect(0);
+	ASSERT_FALSE(matocsserv_has_incomplete_chunk_registration());
+	// Rechecking the same request must not turn its lost reply into confirmation.
+	for (unsigned attempt = 0; attempt < 2; ++attempt) {
+		EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery),
+		          SAUNAFS_ERROR_NOCHUNKSERVERS);
+	}
+	ChunkMutationDiscovery freshRequest;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, freshRequest), SAUNAFS_STATUS_OK);
+}
+
+TEST_F(MatocsservInventoryTest, UnansweredDiscoveryStillAllowsNewAllocation) {
+	connect();
+	ChunkMutationPlan plan;
+	plan.chunkId = plan.targetChunkId = 17;
+	plan.chunkVersion = 3;
+	plan.targetVersion = 4;
+	ChunkMutationDiscovery discovery;
+	ASSERT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	disconnect(0);
+
+	// The replay may find a different plan. A new allocation needs no inventory evidence.
+	plan.chunkId = 0;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
 }
 
 TEST_F(MatocsservInventoryTest, IdentityRegistrationDoesNotRequireAnInventory) {
