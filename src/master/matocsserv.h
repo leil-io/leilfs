@@ -211,8 +211,9 @@ csdbentry *matocsserv_get_csdb(matocsserventry* eptr);
 
 /// A connected chunkserver entry for unit tests, linked with @p entry both ways when one is
 /// given, so the chunk registry addresses it and sends to it as it does to a registered one.
+/// Listed connections also participate in client query fan-out and target cleanup.
 matocsserventry *matocsserv_test_connection(csdbentry *entry, uint32_t ip, uint16_t port,
-                                            uint32_t version);
+                                            uint32_t version, bool listed = false);
 void matocsserv_test_connection_free(matocsserventry *eptr);
 
 /// Handles query replies for discovery and disk-state refreshes.
@@ -265,6 +266,8 @@ void rehash_disk_state_refreshes(matocsserventry *server);
 void fill_output_packets(matocsserventry *server);
 void expire_disk_state_refresh(matocsserventry *server, uint64_t chunkId, SteadyTimePoint now);
 std::size_t pending_disk_state_refreshes(const matocsserventry *server);
+// Inject a missing reply count while retaining the connection targets.
+void clear_chunk_query_reply_count(uint64_t chunkId);
 }  // namespace matocsserv_test
 
 /*! \brief Maximum number of deferred client waits. */
