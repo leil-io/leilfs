@@ -229,8 +229,8 @@ public:
 	/// Reply to a query about the parts of several chunks, with the @p generation the query
 	/// carried. @p found lists the parts the chunkserver holds, @p busy those a job holds, so
 	/// their version is not known. With @p discoveryReady the chunkserver's startup scan had
-	/// ended before the lookup: only then is a queried chunk without a part not there. Master
-	/// does not query.
+	/// ended before the lookup: only then is an ID neither found nor busy absent.
+	/// Missing readiness in an older reply is treated as unknown.
 	virtual void gotChunkQueryAnswer(matocsserventry * /*ptr*/, uint64_t /*generation*/,
 	                                 const std::vector<uint64_t> & /*queriedChunkIds*/,
 	                                 const std::vector<ChunkWithVersionAndType> & /*found*/,
