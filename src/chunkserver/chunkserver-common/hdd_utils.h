@@ -39,9 +39,17 @@ inline std::deque<ChunkWithType> gDamagedChunks;
 inline std::deque<ChunkWithType> gLostChunks;
 inline std::deque<ChunkWithVersionAndType> gNewChunks;
 
+/// Why a part report entered gNewChunks. Master takes every report and must tell the disk scan
+/// ones apart; a metadata server that gets no inventory takes only marked and disk state ones.
+enum class ChunkReportOrigin : uint8_t {
+	kOther,      ///< Any other report: a part listed by a disk that keeps its own index.
+	kDiskScan,   ///< Found by a disk scan: Master gets a batch holding one as registration.
+	kDiskState,  ///< Sent again after its disk's removal mark or read-only state changed.
+};
+
 struct ChunkReportOriginRun {
-	std::size_t count;
-	bool fromDiskScan;
+	std::size_t count;         ///< How many consecutive entries of gNewChunks share the origin.
+	ChunkReportOrigin origin;  ///< Why those entries were queued.
 };
 
 /// Consecutive origins of entries in gNewChunks, stored as run lengths. The
@@ -64,15 +72,14 @@ inline std::mutex gMasterReportsLock;
 inline std::atomic_bool gRegistrationSweepActive{false};
 
 /// Appends a chunk report and records its origin in the same critical section.
-inline void hddEnqueueChunkReport(const ChunkWithVersionAndType &chunk, bool fromDiskScan) {
+inline void hddEnqueueChunkReport(const ChunkWithVersionAndType &chunk, ChunkReportOrigin origin) {
 	if (gRegistrationSweepActive.load(std::memory_order_acquire)) { return; }
 	std::lock_guard lockGuard(gMasterReportsLock);
 	// Registration start clears the queue under this lock after enabling suppression.
 	if (gRegistrationSweepActive.load(std::memory_order_acquire)) { return; }
 	gNewChunks.push_back(chunk);
-	if (gNewChunkReportOriginRuns.empty() ||
-	    gNewChunkReportOriginRuns.back().fromDiskScan != fromDiskScan) {
-		gNewChunkReportOriginRuns.push_back({1, fromDiskScan});
+	if (gNewChunkReportOriginRuns.empty() || gNewChunkReportOriginRuns.back().origin != origin) {
+		gNewChunkReportOriginRuns.push_back({1, origin});
 	} else {
 		++gNewChunkReportOriginRuns.back().count;
 	}

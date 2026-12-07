@@ -1300,6 +1300,7 @@ void MasterConn::resetPackets() {
 
 void MasterConn::requeueUnsentReports() {
 	tlsWriteRetryQueue_ = nullptr;
+	std::vector<ChunkWithVersionAndType> marks;
 	while (!outputPackets_.empty()) {
 		auto output = std::move(outputPackets_.front());
 		outputPackets_.pop();
@@ -1307,7 +1308,8 @@ void MasterConn::requeueUnsentReports() {
 		if (output.packet.size() < PacketHeader::kSize) { continue; }
 		PacketHeader header;
 		deserializePacketHeader(output.packet, header);
-		if (header.type != SAU_CSTOMA_CHUNK_LOST && header.type != SAU_CSTOMA_CHUNK_DAMAGED) {
+		if (header.type != SAU_CSTOMA_CHUNK_LOST && header.type != SAU_CSTOMA_CHUNK_DAMAGED &&
+		    header.type != SAU_CSTOMA_CHUNK_NEW) {
 			continue;
 		}
 
@@ -1315,6 +1317,13 @@ void MasterConn::requeueUnsentReports() {
 		// send: a report that arrives twice is harmless, one that never arrives is not.
 		const std::vector<uint8_t> payload(output.packet.begin() + PacketHeader::kSize,
 		                                   output.packet.end());
+		if (header.type == SAU_CSTOMA_CHUNK_NEW) {
+			std::vector<ChunkWithVersionAndType> packetMarks;
+			cstoma::chunkNew::deserialize(payload, packetMarks);
+			marks.insert(marks.end(), packetMarks.begin(), packetMarks.end());
+			continue;
+		}
+
 		std::vector<ChunkWithType> chunks;
 		if (header.type == SAU_CSTOMA_CHUNK_LOST) {
 			cstoma::chunkLost::deserialize(payload, chunks);
@@ -1324,4 +1333,7 @@ void MasterConn::requeueUnsentReports() {
 			for (const auto &chunk : chunks) { hddReportDamagedChunk(chunk.id, chunk.type); }
 		}
 	}
+
+	// Prepending each packet as it is decoded would reverse their order.
+	hddRequeueMarkReports(marks);
 }

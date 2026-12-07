@@ -174,9 +174,11 @@ void masterconn_check_hdd_reports() {
 				}
 			}
 		} else {
-			// A new-chunk report never creates membership on an identity-registered connection,
-			// so the queue is dropped instead of sent.
-			hddDiscardNewChunks();
+			// Without inventory only removal marks matter: they let the metadata server move the
+			// parts off a marked disk, and a cleared mark stops that.
+			std::vector<ChunkWithVersionAndType> marks;
+			hddGetMarkReports(marks, chunkBulkSize);
+			if (!marks.empty()) { eptr->createAttachedPacket(cstoma::chunkNew::build(marks)); }
 		}
 	}
 }

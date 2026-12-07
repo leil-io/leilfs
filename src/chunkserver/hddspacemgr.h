@@ -42,6 +42,15 @@ void hddReportLostChunk(uint64_t chunkid, ChunkPartType chunk_type);
 ///                 by a disk scan, which the master must see as registration.
 void hddGetNewChunks(std::vector<ChunkWithVersionAndType> &chunks, std::size_t limit,
                      bool *fromScan = nullptr);
+
+/// Takes the reports a metadata server that gets no inventory needs: parts with the to-delete flag
+/// (their disk is marked for removal or read-only), and every part of a disk whose mark or
+/// read-only state changed, with the flag when the disk has it. Looks at no more than @p limit
+/// queued reports, and drops the others it looks at.
+void hddGetMarkReports(std::vector<ChunkWithVersionAndType> &chunks, std::size_t limit);
+
+/// Restores mark reports ahead of all queued reports, in their original order.
+void hddRequeueMarkReports(const std::vector<ChunkWithVersionAndType> &chunks);
 void hddDiscardNewChunks();
 
 /* Both must be called with the disks mutex locked */

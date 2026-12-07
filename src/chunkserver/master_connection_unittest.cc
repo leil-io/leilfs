@@ -43,6 +43,7 @@
 #include "chunkserver/hddspacemgr.h"
 #include "chunkserver/master_connection.h"
 #include "chunkserver/masterconn.h"
+#include "common/chunk_version_with_todel_flag.h"
 #include "common/slice_traits.h"
 #include "protocol/cstoma.h"
 #include "protocol/matocs.h"
@@ -1026,6 +1027,39 @@ TEST_F(MasterConnOutputQueueTests, PartiallySentPacketPrecedesPriorityPackets) {
 	EXPECT_EQ((MessageBuffer{0, 0}), popNextPacket());
 	EXPECT_EQ(MessageBuffer{1}, popNextPacket());
 	EXPECT_EQ(MessageBuffer{2}, popNextPacket());
+}
+
+TEST_F(MasterConnOutputQueueTests, UnsentRemovalReportsReplayBeforeNewerReports) {
+	// An interrupted mark and its queued clear must both precede the next change of the disk.
+	MasterJobPool jobPool("report-test", 1, 10);
+	MasterJobPool replicationPool("report-repl", 1, 10);
+	masterConn_.setMode(ConnectionMode::CONNECTED);
+
+	// Only a connection without inventory requeues unsent reports at close.
+	masterConn_.setSendInventory(false);
+	hddDiscardNewChunks();
+
+	// The first report is partially sent. A mark carries the to-delete flag. A clear omits it
+	// and passes the filter only as a disk state report.
+	const auto chunkType = slice_traits::standard::ChunkPartType();
+	const ChunkWithVersionAndType firstMark(701, common::combineVersionWithTodelFlag(3, true),
+	                                        chunkType);
+	const ChunkWithVersionAndType clearMark(701, 4, chunkType);
+	const ChunkWithVersionAndType nextMark(701, common::combineVersionWithTodelFlag(5, true),
+	                                       chunkType);
+	masterConn_.createAttachedPacket(cstoma::chunkNew::build(std::vector{firstMark}));
+	markOrdinaryHeadPartiallySent();
+	masterConn_.createAttachedPacket(cstoma::chunkNew::build(std::vector{clearMark}));
+	hddEnqueueChunkReport(nextMark, ChunkReportOrigin::kDiskState);
+
+	// The report queue is the only way these entries can reach the next socket.
+	masterConn_.setMode(ConnectionMode::KILL);
+	masterconn_close_connection(jobPool, replicationPool, masterConn_, 0);
+
+	std::vector<ChunkWithVersionAndType> reports;
+	hddGetMarkReports(reports, 4);
+	EXPECT_EQ((std::vector{firstMark, clearMark, nextMark}), reports);
+	EXPECT_TRUE(masterConn_.isOutputQueueEmpty());
 }
 
 class MasterConnTlsOutputQueueTests : public MasterConnOutputQueueTests {

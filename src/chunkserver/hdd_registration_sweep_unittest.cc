@@ -1482,8 +1482,10 @@ TEST_F(RegistrationSweepTests, DuplicateInsertDoesNotChangeTheTypeIndex) {
 
 TEST_F(RegistrationSweepTests, SharedReportQueueSuppressesReportsDuringPull) {
 	hddRegistrationSweepBegin(RegistrationSweepMode::kPull);
-	hddEnqueueChunkReport(ChunkWithVersionAndType(1, 1, ChunkPartType()), true);
-	hddEnqueueChunkReport(ChunkWithVersionAndType(2, 1, ChunkPartType()), false);
+	hddEnqueueChunkReport(ChunkWithVersionAndType(1, 1, ChunkPartType()),
+	                      ChunkReportOrigin::kDiskScan);
+	hddEnqueueChunkReport(ChunkWithVersionAndType(2, 1, ChunkPartType()),
+	                      ChunkReportOrigin::kOther);
 	std::lock_guard reportsLock(gMasterReportsLock);
 	EXPECT_TRUE(gNewChunks.empty());
 	EXPECT_TRUE(gNewChunkReportOriginRuns.empty());
@@ -1502,9 +1504,9 @@ TEST_F(RegistrationSweepTests, DropsReportedAndRemovedAnnouncements) {
 	ASSERT_NE(addChunk(3), nullptr);
 
 	const auto type = ChunkPartType();
-	hddEnqueueChunkReport(ChunkWithVersionAndType(1, 1, type), true);
-	hddEnqueueChunkReport(ChunkWithVersionAndType(2, 1, type), true);
-	hddEnqueueChunkReport(ChunkWithVersionAndType(3, 1, type), false);
+	hddEnqueueChunkReport(ChunkWithVersionAndType(1, 1, type), ChunkReportOrigin::kDiskScan);
+	hddEnqueueChunkReport(ChunkWithVersionAndType(2, 1, type), ChunkReportOrigin::kDiskScan);
+	hddEnqueueChunkReport(ChunkWithVersionAndType(3, 1, type), ChunkReportOrigin::kOther);
 	std::vector<ChunkWithVersionAndType> bulk;
 	bool fromScan = false;
 	hddGetNewChunks(bulk, 3, &fromScan);
@@ -1517,7 +1519,7 @@ TEST_F(RegistrationSweepTests, DropsReportedAndRemovedAnnouncements) {
 TEST_F(RegistrationSweepTests, StartsWithoutPreRegistrationNewChunkQueue) {
 	ASSERT_NE(addChunk(1), nullptr);
 	const auto type = ChunkPartType();
-	hddEnqueueChunkReport(ChunkWithVersionAndType(1, 1, type), true);
+	hddEnqueueChunkReport(ChunkWithVersionAndType(1, 1, type), ChunkReportOrigin::kDiskScan);
 
 	hddRegistrationSweepBegin(RegistrationSweepMode::kPull);
 

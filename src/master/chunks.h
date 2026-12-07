@@ -129,8 +129,9 @@ void chunk_dump(void);
 /// locations outside memory and the in-memory chunk table. The csdbentry outlives connections,
 /// so a location stays valid across a reconnect; its eptr says whether the server is live.
 struct ChunkPartLocation {
-	csdbentry *server;
-	ChunkPartType partType;
+	csdbentry *server;       ///< Its chunkserver, kept across reconnects.
+	ChunkPartType partType;  ///< A standard copy, or which erasure-coded part.
+	bool marked = false;     ///< On a disk marked for removal: the planner moves the part off it.
 };
 
 /// The two commands the maintenance planner issues to chunkservers.

@@ -137,6 +137,11 @@ void ChunkOperationsBase::serverHasChunks(matocsserventry *ptr,
 	for (const auto &chunk : chunks) { serverHasChunk(ptr, chunk.id, chunk.version, chunk.type); }
 }
 
+void ChunkOperationsBase::newChunks(matocsserventry *ptr,
+                                    const std::vector<ChunkWithVersionAndType> &chunks) {
+	serverHasChunks(ptr, chunks);
+}
+
 void ChunkOperationsBase::damaged(matocsserventry *ptr, uint64_t chunkid, ChunkPartType chunkType) {
 	chunk_damaged(ptr, chunkid, chunkType);
 }

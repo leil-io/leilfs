@@ -243,7 +243,7 @@ public:
 
 	void resetPackets();
 
-	/// Returns lost and damaged reports still queued for this socket to the disk report queues,
+	/// Returns this socket's unsent lost, damaged, and removal mark reports to the disk queues,
 	/// so the next registered connection delivers them without an inventory.
 	void requeueUnsentReports();
 

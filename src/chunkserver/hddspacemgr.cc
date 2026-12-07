@@ -161,20 +161,25 @@ void hddGetLostChunks(std::vector<ChunkWithType> &chunks, std::size_t limit) {
 }
 
 static void hddQueueChunkReport(uint64_t id, uint32_t version, bool todel, ChunkPartType type,
-                                bool fromDiskScan) {
+                                ChunkReportOrigin origin) {
 	TRACETHIS();
 	hddEnqueueChunkReport(
 	    ChunkWithVersionAndType(id, common::combineVersionWithTodelFlag(version, todel), type),
-	    fromDiskScan);
+	    origin);
 }
 
 void hddReportNewChunkToMaster(uint64_t id, uint32_t version, bool todel, ChunkPartType type) {
-	hddQueueChunkReport(id, version, todel, type, false);
+	hddQueueChunkReport(id, version, todel, type, ChunkReportOrigin::kOther);
 }
 
 static void hddReportScannedChunkToMaster(uint64_t id, uint32_t version, bool todel,
                                           ChunkPartType type) {
-	hddQueueChunkReport(id, version, todel, type, true);
+	hddQueueChunkReport(id, version, todel, type, ChunkReportOrigin::kDiskScan);
+}
+
+static void hddReportDiskStateChunkToMaster(uint64_t id, uint32_t version, bool todel,
+                                            ChunkPartType type) {
+	hddQueueChunkReport(id, version, todel, type, ChunkReportOrigin::kDiskState);
 }
 
 /// Drops reports for removed chunks or chunks already reported this session.
@@ -195,7 +200,7 @@ void hddGetNewChunks(std::vector<ChunkWithVersionAndType> &chunks, std::size_t l
 			sassert(!gNewChunkReportOriginRuns.empty());
 			auto &run = gNewChunkReportOriginRuns.front();
 			const auto consumed = std::min(remaining, run.count);
-			if (run.fromDiskScan) { batchContainsScannedChunk = true; }
+			if (run.origin == ChunkReportOrigin::kDiskScan) { batchContainsScannedChunk = true; }
 			run.count -= consumed;
 			remaining -= consumed;
 			if (run.count == 0) { gNewChunkReportOriginRuns.pop_front(); }
@@ -211,6 +216,40 @@ void hddGetNewChunks(std::vector<ChunkWithVersionAndType> &chunks, std::size_t l
 	// Filter after releasing gMasterReportsLock: producers acquire
 	// gChunksMapMutex first, so holding both here would invert the lock order.
 	hddRegistrationSweepDropReported(chunks);
+}
+
+void hddGetMarkReports(std::vector<ChunkWithVersionAndType> &chunks, std::size_t limit) {
+	TRACETHIS();
+	chunks.clear();
+	std::lock_guard lockGuard(gMasterReportsLock);
+
+	// One call holds the queue's lock for at most one batch of entries, kept or dropped.
+	for (std::size_t looked = 0; looked < limit && !gNewChunks.empty(); ++looked) {
+		sassert(!gNewChunkReportOriginRuns.empty());
+		auto &run = gNewChunkReportOriginRuns.front();
+		const auto &chunk = gNewChunks.front();
+		if (run.origin == ChunkReportOrigin::kDiskState || common::getTodelFlag(chunk.version)) {
+			chunks.push_back(chunk);
+		}
+		gNewChunks.pop_front();
+		--run.count;
+		if (run.count == 0) { gNewChunkReportOriginRuns.pop_front(); }
+	}
+}
+
+void hddRequeueMarkReports(const std::vector<ChunkWithVersionAndType> &chunks) {
+	if (chunks.empty()) { return; }
+
+	// Record replayed reports as disk state changes so the next connection's filter keeps
+	// reports without the to-delete flag too.
+	std::lock_guard lockGuard(gMasterReportsLock);
+	gNewChunks.insert(gNewChunks.begin(), chunks.begin(), chunks.end());
+	if (gNewChunkReportOriginRuns.empty() ||
+	    gNewChunkReportOriginRuns.front().origin != ChunkReportOrigin::kDiskState) {
+		gNewChunkReportOriginRuns.push_front({chunks.size(), ChunkReportOrigin::kDiskState});
+	} else {
+		gNewChunkReportOriginRuns.front().count += chunks.size();
+	}
 }
 
 void hddDiscardNewChunks() {
@@ -405,8 +444,8 @@ void hddSendDataToMaster(IDisk *disk, SendDataToMasterMode mode) {
 				// must survive duplicate filtering.
 				chunk->setRegistrationEpoch(0);
 				hddNoteChunkForRegistration(chunkToKey(*chunk));
-				hddReportNewChunkToMaster(chunk->id(), chunk->version(),
-				                          markedForDeletion, chunk->type());
+				hddReportDiskStateChunkToMaster(chunk->id(), chunk->version(), markedForDeletion,
+				                                chunk->type());
 			}
 		}
 	}

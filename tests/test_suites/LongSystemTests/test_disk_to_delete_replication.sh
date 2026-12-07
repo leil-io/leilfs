@@ -70,7 +70,8 @@ saunafs_chunkserver_daemon 0 reload
 saunafs_chunkserver_daemon 3 start
 
 # Check if files from marked disk will be replicated and deleted
-assert_eventually_prints 0 "find $RAMDISK_DIR/hdd_0_1 -name chunk_0 | wc -l" "30 seconds"
+assert_eventually_prints 0 "find ${RAMDISK_DIR}/hdd_0_1 -name 'chunk*${chunk_data_extension}' \
+	-o -name 'chunk*${chunk_metadata_extension}' | wc -l" "30 seconds"
 
 # Check number of chunks for each file
 for file in */*; do
