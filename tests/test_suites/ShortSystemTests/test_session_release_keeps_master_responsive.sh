@@ -13,7 +13,8 @@ CHUNKSERVERS=1 \
 	USE_RAMDISK=YES \
 	MASTER_EXTRA_CONFIG="SESSION_SUSTAIN_TIME=60" \
 	MOUNT_EXTRA_CONFIG="sfsreportreservedperiod=1800" \
-	CHUNKSERVER_EXTRA_CONFIG="MASTER_TIMEOUT = 2|MAGIC_DEBUG_LOG=${TEMP_DIR}/chunkserver.log|`
+	CHUNKSERVER_EXTRA_CONFIG="MASTER_TIMEOUT = 2|MASTER_RECONNECTION_DELAY = 1|`
+		`MAGIC_DEBUG_LOG=${TEMP_DIR}/chunkserver.log|`
 		`LOG_FLUSH_ON=DEBUG" \
 	setup_local_empty_saunafs info
 
@@ -26,6 +27,10 @@ session_release_hold_deleted_files "${info[mount0]}/held0" "${files}" "${files_p
 session_release_hold_deleted_files "${info[mount1]}/held1" "${files}" "${files_per_holder}"
 session_release_wait_for_holders '3 minutes'
 assert_equals "$((2 * files))" "$(session_release_reserved_files)"
+
+# Monitor reconnects after the files are open and deleted and the chunkserver is connected.
+assert_eventually '[[ $(saunafs_ready_chunkservers_count) == 1 ]]'
+registration_baseline=$(grep -c 'MasterConn: registered to MDS' "${TEMP_DIR}/chunkserver.log")
 
 # delete-session: a stopped mount cannot reconnect, so only the release frees its files.
 session=$(session_release_session_id 0)
@@ -49,6 +54,8 @@ assert_success kill -KILL "${mount1}"
 assert_success saunafs_fusermount -u -z "${info[mount1]}"
 session_release_expect_answer_during_release 0 "${files}" "${TEMP_DIR}/expiry-samples"
 
-# The chunkserver never lost the master: it registered once, at start.
-assert_equals 1 "$(grep -c 'MasterConn: registered to MDS' "${TEMP_DIR}/chunkserver.log")"
+# No new registrations should complete while sessions are being released.
+assert_eventually '[[ $(saunafs_ready_chunkservers_count) == 1 ]]'
+assert_equals "${registration_baseline}" \
+	"$(grep -c 'MasterConn: registered to MDS' "${TEMP_DIR}/chunkserver.log")"
 session_release_cleanup
