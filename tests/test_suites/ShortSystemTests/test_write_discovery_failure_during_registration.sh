@@ -5,9 +5,12 @@ timeout_set '2 minutes'
 
 # @generator
 # _wrapper() {
-#     @callback@ "DISCOVERY_FAILURE_MODE=timeout"
-#     @callback@ "DISCOVERY_FAILURE_MODE=disabled"
-#     @callback@ "DISCOVERY_FAILURE_MODE=limit"
+#     local scenario failed=0
+#     for scenario in timeout disabled limit; do
+#         @callback@ "DISCOVERY_FAILURE_MODE=${scenario}"
+#         if (( status != 0 )); then failed=1; fi
+#     done
+#     status=${failed}
 # }
 # @endgenerator
 
