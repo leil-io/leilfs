@@ -72,6 +72,9 @@ bool chunk_get_lock_state(uint64_t chunkid, uint32_t &lockid, uint32_t &lockedto
 bool chunk_exists(uint64_t chunkid);
 
 #ifndef METARESTORE
+/// Discards the last lookup when registry connections change, so the next lookup checks parts.
+void chunk_invalidate_last_lookup();
+
 /// True when the chunk's copies changed since the last version operation completed, so the
 /// next write must bump the version first. False for an unknown chunk.
 bool chunk_needs_version_increase(uint64_t chunkid);
@@ -229,9 +232,8 @@ struct ChunkMutationPlan {
 	uint8_t goal = 0;
 	/// The new chunk length of a truncate.
 	uint32_t length = 0;
-	/// A part the operation addresses, by the chunkserver's registry id and address: a plan
-	/// applied after a KV commit outlives the connections it was made on, and a registry id can
-	/// be freed and reused meanwhile, so the address names the server and the id confirms it.
+	/// A planned destination bound to its server and connection. A deferred plan may outlive
+	/// that connection, even when the registry ID and address are unchanged.
 	struct Part {
 		/// The chunkserver's id in the chunkserver registry.
 		uint16_t csid = 0;
@@ -240,6 +242,8 @@ struct ChunkMutationPlan {
 		uint16_t port = 0;
 		/// The part type on that chunkserver.
 		ChunkPartType type;
+		/// Connection on which this destination was selected.
+		uint32_t connectionGeneration = 0;
 	};
 	/// The parts the operation addresses: a created chunk's, or the valid parts of the chunk the
 	/// request named.

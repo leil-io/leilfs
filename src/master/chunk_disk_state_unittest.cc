@@ -21,6 +21,8 @@
 #include <array>
 #include <memory>
 #include <set>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -33,6 +35,7 @@
 #include "master/chunk_operations_in_memory.h"
 #include "master/chunks.h"
 #include "master/chunkserver_db.h"
+#include "master/filesystem.h"
 #include "master/filesystem_node.h"
 #include "master/filesystem_operations.h"
 #include "master/goal_config_loader.h"
@@ -40,6 +43,11 @@
 #include "protocol/cstoma.h"
 #include "protocol/matocs.h"
 #include "unittests/packet.h"
+
+// Use the registration handlers without exposing the connection definition.
+void matocsserv_sau_register_host(matocsserventry *, const std::vector<uint8_t> &);
+void matocsserv_sau_register_space(matocsserventry *, const std::vector<uint8_t> &);
+void matocsserv_sau_register_chunks_end(matocsserventry *, const std::vector<uint8_t> &);
 
 namespace {
 
@@ -311,7 +319,172 @@ protected:
 	Signal<uint64_t, uint32_t, uint32_t, uint32_t> previousSignal;
 };
 
+class ChunkReconnectTest : public ChunkDiskStateTest {
+protected:
+	void SetUp() override {
+		// Use real registry entries instead of the base fixture's synthetic IDs.
+		previousFilesystem = std::move(gFSOperations);
+		gFSOperations = std::make_unique<DiskStateFilesystemOperations>();
+		previousOperations = std::move(gChunkOperations);
+		gChunkOperations = std::make_unique<ChunkOperationsInMemory>();
+		previousSignal = std::move(gChunkChangedSignal);
+		gChunkChangedSignal = {};
+		previousClusterId = std::exchange(gClusterId, "reconnect-test");
+		chunk_invalidate_goal_cache();
+		ASSERT_EQ(chunk_strinit(), 1);
+		eventloop_updatetime();
+
+		registerServer();
+		ASSERT_FALSE(matocsserv_is_killed(server));
+		ASSERT_NE(matocsserv_get_csdb(server), nullptr);
+		chunk_create_with_goal_counters(kChunkId, kVersion, {{1, 1}}, 0, 0);
+		report(kVersion, false);
+		finishRegistration();
+	}
+
+	void TearDown() override {
+		chunk_unload();
+		matocsserv_test_connection_free(server);
+		csdb_remove_server(kAddress, kPort);
+		chunk_invalidate_goal_cache();
+		gClusterId = std::move(previousClusterId);
+		gChunkChangedSignal = std::move(previousSignal);
+		gChunkOperations = std::move(previousOperations);
+		gFSOperations = std::move(previousFilesystem);
+	}
+
+	void registerServer() {
+		server = matocsserv_test_connection(nullptr, kAddress, kPort, SAUNAFS_VERSHEX);
+		gChunkOperations->serverUnlabelledConnected();
+		auto host = cstoma::registerHost::build(kAddress, kPort, 60000, SAUNAFS_VERSHEX, gClusterId);
+		removeHeaderInPlace(host);
+		matocsserv_sau_register_host(server, host);
+		auto space = cstoma::registerSpace::build(0, 0, 0, 0, 0, 0);
+		removeHeaderInPlace(space);
+		matocsserv_sau_register_space(server, space);
+		Access::takePackets(server);
+	}
+
+	void finishRegistration() {
+		auto packet = cstoma::registerChunksEnd::build(1);
+		removeHeaderInPlace(packet);
+		matocsserv_sau_register_chunks_end(server, packet);
+	}
+
+	void reconnectBeforeCleanup(bool forgetRegistry = false) {
+		auto *registry = matocsserv_get_csdb(server);
+		const auto csid = registry->csid;
+		gChunkOperations->serverDisconnected(server, matocsserv_get_label(server));
+		csdb_lost_connection(kAddress, kPort);
+		matocsserv_test_connection_free(std::exchange(server, nullptr));
+		if (forgetRegistry) { ASSERT_EQ(csdb_remove_server(kAddress, kPort), 1); }
+
+		// Reconnect before any chunk lookup or zombie-cleanup pass can drop old parts.
+		registerServer();
+		if (!forgetRegistry) { EXPECT_EQ(matocsserv_get_csdb(server), registry); }
+		EXPECT_EQ(matocsserv_get_csdb(server)->csid, csid);
+	}
+
+	void expectNoCurrentCopy(uint32_t currentVersion) {
+		std::vector<ChunkPartLocation> parts;
+		ASSERT_EQ(chunk_get_mutation_parts(kChunkId, currentVersion, parts, 255),
+		          SAUNAFS_STATUS_OK);
+		EXPECT_TRUE(parts.empty()) << "the new connection reported only an older disk version";
+		ChunkPartState state;
+		if (chunk_get_part_state(server, kChunkId, type, state)) {
+			EXPECT_FALSE(state.valid);
+			EXPECT_FALSE(state.busy);
+		}
+	}
+
+	static constexpr uint32_t kAddress = 0x0a000002;
+	static constexpr uint16_t kPort = 22000;
+	std::string previousClusterId;
+};
+
 }  // namespace
+
+TEST_F(ChunkReconnectTest, OlderInventoryAfterReconnectDoesNotPreserveBusyCopy) {
+	// Drop the real SET_VERSION command: disk remains at 7 while the master expects 8.
+	startVersionChange();
+	expectState(kVersion + 1, true, false);
+	ASSERT_TRUE(chunk_operation_owes_replies(kChunkId));
+	reconnectBeforeCleanup();
+	report(kVersion, false);
+	finishRegistration();
+
+	expectNoCurrentCopy(kVersion + 1);
+	EXPECT_FALSE(chunk_operation_owes_replies(kChunkId));
+	EXPECT_FALSE(chunk_operation_running(kChunkId));
+}
+
+TEST_F(ChunkReconnectTest, OlderInventoryAfterReconnectDoesNotPreserveValidCopy) {
+	expectState(kVersion, false, false);
+	reconnectBeforeCleanup();
+	report(kVersion - 1, false);
+	finishRegistration();
+
+	expectNoCurrentCopy(kVersion);
+}
+
+TEST_F(ChunkReconnectTest, DelayedOlderReportOnSameConnectionPreservesBusyCopy) {
+	startVersionChange();
+	report(kVersion, false);
+	expectState(kVersion + 1, true, false);
+	EXPECT_TRUE(chunk_operation_owes_replies(kChunkId));
+	chunk_got_setversion_status(server, kChunkId, type, SAUNAFS_STATUS_OK);
+	expectState(kVersion + 1, false, false);
+	EXPECT_FALSE(chunk_operation_running(kChunkId));
+}
+
+TEST_F(ChunkReconnectTest, DelayedOlderReportOnSameConnectionPreservesValidCopy) {
+	report(kVersion - 1, false);
+	expectState(kVersion, false, false);
+}
+
+TEST_F(ChunkReconnectTest, CurrentInventoryAfterReconnectRemainsUsable) {
+	reconnectBeforeCleanup();
+	report(kVersion, false);
+	finishRegistration();
+	expectState(kVersion, false, false);
+	std::vector<ChunkPartLocation> parts;
+	ASSERT_EQ(chunk_get_mutation_parts(kChunkId, kVersion, parts, 255), SAUNAFS_STATUS_OK);
+	ASSERT_EQ(parts.size(), 1U);
+	EXPECT_EQ(parts.front().server, matocsserv_get_csdb(server));
+}
+
+TEST_F(ChunkReconnectTest, CurrentInventoryAfterReconnectDoesNotKeepOldBusyOperation) {
+	startVersionChange();
+	// Disk applied version 8, but the reply was lost when the old connection closed.
+	reconnectBeforeCleanup();
+	report(kVersion + 1, false);
+	finishRegistration();
+	expectState(kVersion + 1, false, false);
+	EXPECT_FALSE(chunk_operation_owes_replies(kChunkId));
+	EXPECT_FALSE(chunk_operation_running(kChunkId));
+}
+
+TEST_F(ChunkReconnectTest, MutationPlanDoesNotCrossAReconnect) {
+	chunk_require_version_increase(kChunkId);
+	const auto plan = chunk_plan_modify(kChunkId, 0, 1, false, 0);
+	ASSERT_EQ(plan.status, SAUNAFS_STATUS_OK);
+	reconnectBeforeCleanup();
+	report(kVersion, false);
+	finishRegistration();
+
+	// A deferred plan must be reconsidered even when ID, address and disk version match.
+	uint8_t operation = 0;
+	EXPECT_FALSE(chunk_apply_mutation_plan(plan, operation));
+	expectState(kVersion, false, false);
+	EXPECT_TRUE(Access::takePackets(server).empty());
+}
+
+TEST_F(ChunkReconnectTest, OlderInventoryAfterRegistryIdReuseDoesNotPreserveValidCopy) {
+	reconnectBeforeCleanup(true);
+	report(kVersion - 1, false);
+	finishRegistration();
+	expectNoCurrentCopy(kVersion);
+}
 
 TEST_F(ChunkDiskStateTest, ClearsToDeleteUsingFreshStateWithoutRollingBackVersion) {
 	report(kVersion, true);
