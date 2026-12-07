@@ -28,6 +28,11 @@ CHUNKSERVERS=3 \
 	MOUNT_EXTRA_CONFIG="sfscachemode=NEVER,sfsioretries=3" \
 	setup_local_empty_saunafs info
 
+# Pause maintenance before seeding. Starting with delay 0 also lets us resume
+# repair later without retaining the initial replication cooldown.
+add_lines_master_cfg_ 'OPERATIONS_DELAY_INIT = 3600'
+saunafs_master_daemon reload
+
 file_path() {
 	echo "${info[mount0]}/ec21/$(printf 'file_%05d' "$1")"
 }
@@ -40,6 +45,10 @@ assert_success saunafs setgoal ec21 "$ec_dir"
 for ((i = 0; i < FILE_COUNT; ++i)); do
 	FILE_SIZE=$FILE_SIZE file-generate "$(file_path "$i")"
 done
+
+expected_file="${TEMP_DIR}/expected-after-write"
+FILE_SIZE=${FILE_SIZE} file-generate "${expected_file}"
+dd if=/dev/zero of="${expected_file}" bs=4096 count=1 conv=notrunc status=none
 
 first_file=$(file_path 0)
 last_file=$(file_path $((FILE_COUNT - 1)))
@@ -88,12 +97,23 @@ probe_start_ns=$(date +%s%N)
 for probe_file in "${probe_files[@]}"; do
 	MESSAGE="in-place write to EC(2,1) chunk with only 1 of 3 parts registered, $(basename "$probe_file")" \
 		assert_success probe_write "$probe_file"
+	MESSAGE="the write must update all 3 distinct EC parts without repair" \
+		assert_success check_one_file_part_coverage_impl_ "${probe_file}" 3
 done
 
 probe_ms=$(( ($(date +%s%N) - probe_start_ns) / 1000000 ))
 
 echo "EC_WRITE_PROBE_MS: $probe_ms for $PROBE_COUNT writes"
 assert_less_than "$probe_ms" "$((MAX_PROBE_SECONDS * 1000))"
+
+# Check both the new block and the unchanged tail before inventory convergence.
+for probe_file in "${probe_files[@]}"; do
+	assert_success cmp "${expected_file}" "${probe_file}"
+done
+
+# Exercise background repair only after verifying the write needed no repair.
+add_lines_master_cfg_ 'OPERATIONS_DELAY_INIT = 0'
+saunafs_master_daemon reload
 
 # Wait for both inventories; available capacity does not imply completion.
 for csid in 1 2; do
@@ -115,17 +135,11 @@ done
 MESSAGE="every untouched chunk must have all 3 parts registered once the window closes" \
 	assert_equals 0 "$incomplete"
 
-# Writes bump versions, so late old-version parts may need background repair.
-# Allow queried chunks to regain full redundancy after registration.
-probed_chunks_rebuilt() {
-	local file
-	for file in "${probe_files[@]}"; do
-		[[ "$(count_registered_parts "$file")" -eq 3 ]] || return 1
-	done
-	return 0
-}
-
-assert_eventually 'probed_chunks_rebuilt' '1 minute'
+# Late inventory reports must preserve the parts and data verified above.
+for probe_file in "${probe_files[@]}"; do
+	assert_success check_one_file_part_coverage_impl_ "${probe_file}" 3
+	assert_success cmp "${expected_file}" "${probe_file}"
+done
 
 # Unreported existing parts must not trigger duplicate background repair.
 MESSAGE="registration must not provoke duplicate background replication" \

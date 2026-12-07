@@ -10,6 +10,10 @@ REGISTRATION_CHUNKS_PER_SECOND=5
 PROBE_COUNT=10
 MAX_PROBE_SECONDS=15
 
+# Keep background repair from concealing parts missed by the write.
+master_extra_config="CHUNK_REGISTRATION_CHUNKS_PER_SECOND = ${REGISTRATION_CHUNKS_PER_SECOND}"
+master_extra_config+='|CHUNK_REGISTRATION_BULK_SIZE = 1|OPERATIONS_DELAY_INIT = 3600'
+
 # Keep name storage consistent when promotion reloads the generated configs.
 create_bdb_name_storage_entry_() {
 	echo 'USE_BDB_FOR_NAME_STORAGE = 0'
@@ -22,7 +26,7 @@ MASTERSERVERS=2 \
 	USE_RAMDISK=YES \
 	AUTO_SHADOW_MASTER=NO \
 	MASTER_CUSTOM_GOALS="10 ec21: \$ec(2,1)" \
-	MASTER_EXTRA_CONFIG="CHUNK_REGISTRATION_CHUNKS_PER_SECOND = ${REGISTRATION_CHUNKS_PER_SECOND}|CHUNK_REGISTRATION_BULK_SIZE = 1" \
+	MASTER_EXTRA_CONFIG="${master_extra_config}" \
 	CHUNKSERVER_EXTRA_CONFIG="MASTER_RECONNECTION_DELAY = 1" \
 	MOUNT_EXTRA_CONFIG="sfscachemode=NEVER" \
 	setup_local_empty_saunafs info
@@ -41,6 +45,10 @@ assert_success saunafs setgoal ec21 "$ec_dir"
 for ((i = 0; i < FILE_COUNT; ++i)); do
 	FILE_SIZE=$FILE_SIZE file-generate "$(file_path "$i")"
 done
+
+expected_file="${TEMP_DIR}/expected-after-write"
+FILE_SIZE=${FILE_SIZE} file-generate "${expected_file}"
+dd if=/dev/zero of="${expected_file}" bs=4096 count=1 conv=notrunc status=none
 
 MESSAGE="every chunk must start with all 3 parts known" \
 	assert_eventually_equals "echo 3" \
@@ -109,6 +117,8 @@ for probe_file in "${write_targets[@]}"; do
 	MESSAGE="writing to $(basename "$probe_file") while its parts re-register" \
 		assert_success dd if=/dev/zero of="$probe_file" bs=4096 count=1 \
 			conv=notrunc,fsync status=none
+	MESSAGE="the write must update all 3 distinct EC parts without repair" \
+		assert_success check_one_file_part_coverage_impl_ "${probe_file}" 3
 done
 
 # Place new EC parts on all three chunkservers before inventory completes.
@@ -140,11 +150,15 @@ placement_errors_after=$(grep -c 'No chunk servers' "$syslog_file" | cat)
 MESSAGE="client IO must not fall back to the retry loop during a failover" \
 	assert_equals "$placement_errors_before" "$placement_errors_after"
 
-# Writes bump versions; late old-version parts may need background repair
-# before copy counts converge.
+# Verify full written contents before waiting for the rest of the inventory.
+for probe_file in "${write_targets[@]}"; do
+	assert_success cmp "${expected_file}" "${probe_file}"
+done
+
+# Every seeded chunk must recover its full copy through registration alone.
 assert_eventually_equals "echo $((FILE_COUNT + PROBE_COUNT))" 'count_chunk_copies' '1 minute'
 
-# Validate original data and new files, then check the overwritten blocks.
+# Validate original data, new files, and complete overwritten files.
 for probe_file in "${read_targets[@]}"; do
 	assert_success file-validate "$probe_file"
 done
@@ -152,6 +166,6 @@ for ((p = 1; p <= PROBE_COUNT; ++p)); do
 	assert_success file-validate "$ec_dir/promotion_$p"
 done
 for probe_file in "${write_targets[@]}"; do
-	MESSAGE="the recovered chunk must read back what was written during failover" \
-		assert_success cmp -n 4096 "$probe_file" /dev/zero
+	assert_success check_one_file_part_coverage_impl_ "${probe_file}" 3
+	assert_success cmp "${expected_file}" "${probe_file}"
 done

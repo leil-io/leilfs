@@ -136,6 +136,22 @@ surviving_mutations_registered() {
 MESSAGE="every surviving mutation must be registered after the sweep" \
 	assert_eventually 'surviving_mutations_registered' '30 seconds'
 
+# Deleted copies must not stand in for any surviving seeded chunk. Wait for
+# both master-side completions, then inspect inventory before reading data.
+assert_eventually_equals 'echo 2' 'sweeps_finished_after_promotion' '30 seconds'
+total_files=$(((2 * CHUNK_COUNT + CHUNKS_PER_FILE - 1) / CHUNKS_PER_FILE))
+for ((i = 0; i < total_files; ++i)); do
+	[[ ${i} -eq 1 ]] && continue
+	file="${info[mount0]}/$(printf 'mock_%07d' "${i}")"
+	expected_chunks=$((2 * CHUNK_COUNT - i * CHUNKS_PER_FILE))
+	if ((expected_chunks > CHUNKS_PER_FILE)); then
+		expected_chunks=${CHUNKS_PER_FILE}
+	fi
+
+	MESSAGE="every chunk of surviving seeded file $(basename "${file}") must be registered" \
+		assert_success check_file_chunk_inventory "${file}" "${expected_chunks}" 1
+done
+
 # Verify seeded and surviving new-file contents after convergence.
 expected_head="5a5b58595e5f5c5d5253505156575455"
 assert_equals "$expected_head" \

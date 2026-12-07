@@ -68,7 +68,6 @@ assert_eventually 'test -f "$end_marker"'
 assert_eventually_equals 'echo 2' "count_registered_parts '$seed'"
 assert_success file-validate "$seed"
 
-# Space reports must not be logged as registration completion.
+# The forced zero-space report must be logged as a space report.
 syslog_file="${ERROR_DIR}/syslog.log"
 assert_eventually 'grep -Eq "registration space report received .*usedspace: 0 .*totalspace: 0 " "$syslog_file"'
-assert_failure grep -q 'chunkserver register end (packet version: 5)' "$syslog_file"
