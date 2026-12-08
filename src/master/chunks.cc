@@ -3045,8 +3045,8 @@ uint32_t ChunkWorker::getMinChunkserverVersion(Chunk */*c*/, ChunkPartType /*typ
 
 bool ChunkWorker::tryReplication(Chunk *c, ChunkPartType part_to_recover,
 				matocsserventry *destination_server) {
-	// Rebalancing uses cached candidates too; recheck every background destination here.
-	if (!matocsserv_can_receive_replication(destination_server)) { return false; }
+	// A cached rebalance candidate may now be marked for disconnection.
+	if (matocsserv_is_killed(destination_server)) { return false; }
 
 	// TODO(msulikowski) Prefer VALID over TDVALID copies.
 	std::vector<matocsserventry *> standard_servers;

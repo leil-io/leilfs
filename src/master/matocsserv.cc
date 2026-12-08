@@ -778,11 +778,6 @@ std::vector<std::pair<matocsserventry *, ChunkPartType>> matocsserv_getservers_f
 	return ret;
 }
 
-bool matocsserv_can_receive_replication(const matocsserventry *eptr) {
-	return eptr->mode != ChunkserverConnectionMode::KILL &&
-	       (!eptr->pullRegistration || eptr->chunkRegistrationComplete);
-}
-
 void matocsserv_getservers_lessrepl(const MediaLabel &label, uint32_t min_chunkserver_version,
 		uint16_t replication_write_limit, const IpCounter &ip_counter, std::vector<matocsserventry *> &servers,
 		int &total_matching, int &returned_matching, int &temporarily_unavailable) {
@@ -809,10 +804,7 @@ void matocsserv_getservers_lessrepl(const MediaLabel &label, uint32_t min_chunks
 			matchesRequestedLabel = true;
 		}
 
-		// A missing registry entry is not proof of absence until the pull inventory arrives.
-		// Count deferred peers like busy peers, preserving label and fallback decisions.
-		if (eptr->wrepcounter < replication_write_limit &&
-		    matocsserv_can_receive_replication(eptr.get())) {
+		if (eptr->wrepcounter < replication_write_limit) {
 			servers.push_back(eptr.get());
 			if (matchesRequestedLabel) {
 				++returned_matching;

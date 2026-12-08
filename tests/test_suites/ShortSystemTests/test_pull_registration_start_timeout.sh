@@ -1,8 +1,8 @@
 timeout_set '1 minute'
 
-# Suppress START on the first connection to trigger push fallback.
-# Hold the inventory tail: push bulks must not renew pull credits or enable
-# repair of existing, unreported replicas.
+# Suppress START on the first connection to trigger push fallback. Hold one
+# inventory report to check that fallback does not renew pull credits, while
+# ordinary repair can still proceed before the held report arrives.
 
 master_extra_config='CHUNK_REGISTRATION_CHUNKS_PER_SECOND = 10'
 master_extra_config+='|CHUNK_REGISTRATION_BULK_SIZE = 1'
@@ -48,7 +48,7 @@ opening_marker="$TEMP_DIR/opening-credit-received"
 bulk_marker="$TEMP_DIR/fallback-bulk-forwarded"
 maintenance_marker="$TEMP_DIR/maintenance-loops-completed"
 credit_marker="$TEMP_DIR/unexpected-fallback-credit"
-repair_marker="$TEMP_DIR/premature-repair-request"
+repair_marker="$TEMP_DIR/repair-request-during-registration"
 release_marker="$TEMP_DIR/release-fallback-tail"
 end_marker="$TEMP_DIR/registration-ended"
 proxy_log="$TEMP_DIR/registration-timeout-proxy.log"
@@ -79,14 +79,14 @@ assert_eventually 'test -f "$opening_marker"'
 assert_eventually 'test -f "$bulk_marker"'
 assert_equals 1 "$(count_registered_parts "$target_file")"
 
-# Let maintenance run with incomplete inventory to expose premature repair.
+# Let maintenance run while the target's existing replica remains unreported.
 assert_eventually 'test -f "$maintenance_marker"' '15 seconds'
 
 MESSAGE='timeout fallback bulks must not generate pull credits' \
 	assert_failure test -f "$credit_marker"
 
-MESSAGE='fallback must not enable repair before its inventory finishes' \
-	assert_failure test -f "$repair_marker"
+MESSAGE='repair must remain active while fallback inventory is incomplete' \
+	assert_eventually 'test -f "$repair_marker"' '15 seconds'
 
 assert_failure test -f "$end_marker"
 
