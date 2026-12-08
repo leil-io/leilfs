@@ -147,17 +147,20 @@ inline constexpr std::string_view kEdgeKeyPrefix = "EDGE_";  // Section EDGE 1.0
 inline constexpr std::string_view kFreeKeyPrefix = "FREE_";  // Section FREE 1.0
 
 /// Prefix for chunk records (durable refcount + version)
-/// Format: CHNK_<ChunkId> -> <Version><GoalCount>[<Goal><Count>]*
+/// Format: CHNK_<ChunkId> -> <Version><LockId><LockedTo><BumpOwedSince><GoalCount>
+/// [<Goal><Count>]*[<CopiesInFlight>]
 /// @note ChunkId (64-bit) is serialized as Big Endian in the key, keeping the keyspace in
-/// chunk-id order for range scans. The value is a single datapack big-endian blob: Version
-/// (32-bit), GoalCount (16-bit, number of (Goal, Count) pairs), then that many per-goal reference
-/// counts (Goal 8-bit, Count 8-bit), mirroring ChunkGoalCounters. GoalCount is 16-bit because
-/// per-goal overflow can split one goal across several entries, so the count may exceed 255.
-/// Write locks live elsewhere (a future CHNK_LOCK_ prefix), so they are not part of this record.
+/// chunk-id order for range scans. The value is a single datapack big-endian blob: Version,
+/// LockId, LockedTo and BumpOwedSince (32-bit each), GoalCount (16-bit, number of (Goal, Count)
+/// pairs), then that many per-goal reference counts (Goal 8-bit, Count 8-bit), mirroring
+/// ChunkGoalCounters, then CopiesInFlight (32-bit) only when it is positive. GoalCount is 16-bit
+/// because per-goal overflow can split one goal across several entries, so the count may exceed
+/// 255.
 inline constexpr std::string_view kChunkKeyPrefix = "CHNK_";  // Section CHNK 1.0
 
-/// Chunk membership: CHMB_<u64 id> -> <u8 format><u32 version><u16 count>[<UUID16><u16 type>].
-/// Integers are big-endian. Format 1 allows 1..255 sorted unique pairs (at most 4597 bytes).
+/// Chunk membership: CHMB_<u64 id> -> <u8 format><u32 version><u64 incarnationsHash><u16 count>
+/// [<UUID16><u16 type>]. Integers are big-endian. Format 1 allows 1..255 sorted unique pairs (at
+/// most 4605 bytes).
 /// Absence means unpublished; endpoints and connection state are never stored here.
 inline constexpr std::string_view kChunkMembershipKeyPrefix = "CHMB_";  // Section CHMB 1.0
 
