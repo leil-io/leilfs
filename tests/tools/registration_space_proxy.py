@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hold a zero-space pull registration open to check allocation and repair eligibility."""
+"""Hold a zero-space pull registration open while checking allocation and repair."""
 
 import argparse
 from pathlib import Path

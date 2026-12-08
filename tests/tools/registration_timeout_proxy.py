@@ -44,7 +44,7 @@ def proxy_connection(chunkserver, master, args, fallback):
                     signal(args.end_marker)
             held.clear()
             released = True
-        # Require real maintenance progress before asserting no repair was attempted.
+        # Track maintenance progress while the target report remains held.
         if previous_loop is not None and not released and time.monotonic() >= next_probe:
             current_loop = maintenance_loop_end(args.host, args.client_port)
             if current_loop != previous_loop:

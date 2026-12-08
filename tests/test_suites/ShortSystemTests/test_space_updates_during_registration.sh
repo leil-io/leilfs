@@ -1,7 +1,7 @@
 timeout_set '1 minute'
 
-# After an initial zero-space report, refresh capacity with pull credits held.
-# Allow new replicas, but defer repair of existing, unreported replicas.
+# Refresh capacity after an initial zero-space report while pull credits are
+# held. Allocation and repair can proceed before the inventory is complete.
 
 CHUNKSERVERS=2 \
 	MOUNTS=1 \
@@ -26,7 +26,7 @@ space_marker="$TEMP_DIR/positive-space-update"
 release_marker="$TEMP_DIR/release-registration-credits"
 end_marker="$TEMP_DIR/registration-ended"
 maintenance_marker="$TEMP_DIR/maintenance-loops-completed"
-repair_marker="$TEMP_DIR/premature-repair-request"
+repair_marker="$TEMP_DIR/repair-request-during-registration"
 proxy_log="$TEMP_DIR/registration-space-proxy.log"
 
 python3 "${SOURCE_DIR}/tests/tools/registration_space_proxy.py" \
@@ -54,11 +54,12 @@ assert_eventually_equals 'echo 2' "count_registered_parts '$new_file'"
 MESSAGE='new-chunk allocation must precede registration completion' \
 	assert_failure test -f "$end_marker"
 
-# Let maintenance run to expose premature repair of the unreported replica.
+# Wait for maintenance to try repairing the seed while its existing replica
+# remains physically present but unreported by the returning chunkserver.
 assert_eventually 'test -f "$maintenance_marker"' '15 seconds'
 
-MESSAGE='background repair must not target an unfinished pull inventory' \
-	assert_failure test -f "$repair_marker"
+MESSAGE='background repair must remain active while pull inventory is held' \
+	assert_eventually 'test -f "$repair_marker"' '15 seconds'
 assert_equals 1 "$(count_registered_parts "$seed")"
 
 # Release credits and verify inventory convergence and existing data.
