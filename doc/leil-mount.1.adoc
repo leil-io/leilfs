@@ -40,6 +40,12 @@ Foreground operation.
 *-s*::
 Disable multi-threaded operation.
 
+*-o max_threads=*'N'::
+Set the maximum number of FUSE worker threads for this mount (default 10). This option
+applies to multithreaded mounts when *leil-mount* is built with libfuse 3.12 or newer.
+Values 0 and 1 both leave a single worker. Raise the limit if requests often wait for a
+free worker, for example when many processes create files concurrently on one mount.
+
 LeilFS options:
 
 *-c* 'CFGFILE', *-o sfscfgfile=*'CFGFILE'::

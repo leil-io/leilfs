@@ -187,6 +187,26 @@ int fuse_mnt_check_empty(const char *mnt, mode_t rootmode, off_t rootsize) {
 	return 0;
 }
 
+static int runMultithreadedLoop(struct fuse_session *session,
+                                const struct fuse_cmdline_opts &fuseOpts) {
+#if FUSE_USE_VERSION >= 312
+	struct fuse_loop_config *loopConfig = fuse_loop_cfg_create();
+	if (loopConfig == nullptr) {
+		safs::log_err("cannot allocate the FUSE loop configuration");
+		return -ENOMEM;
+	}
+
+	// Leave max_idle_threads at libfuse's default so idle workers stay alive.
+	fuse_loop_cfg_set_clone_fd(loopConfig, static_cast<unsigned int>(fuseOpts.clone_fd));
+	fuse_loop_cfg_set_max_threads(loopConfig, fuseOpts.max_threads);
+	const int result = fuse_session_loop_mt(session, loopConfig);
+	fuse_loop_cfg_destroy(loopConfig);
+	return result;
+#else
+	return fuse_session_loop_mt(session, fuseOpts.clone_fd);
+#endif
+}
+
 static int mainloop(struct fuse_args *args, struct fuse_cmdline_opts *fuse_opts,
 			struct fuse_conn_info_opts *conn_opts) try {
 	const char *mountpoint = fuse_opts->mountpoint;
@@ -372,7 +392,7 @@ static int mainloop(struct fuse_args *args, struct fuse_cmdline_opts *fuse_opts,
 
 	int err;
 	if (multithread) {
-		err = fuse_session_loop_mt(se, fuse_opts->clone_fd);
+		err = runMultithreadedLoop(se, *fuse_opts);
 	} else {
 		err = fuse_session_loop(se);
 	}
