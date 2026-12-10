@@ -71,11 +71,15 @@ assert_eventually 'saunafs_shadow_synchronized 1'
 
 # Promote with CS1 offline, leaving its replica unknown to the new master.
 saunafs_chunkserver_daemon 1 stop
+promotion_log_offset=$(wc -c < "$ERROR_DIR/syslog.log")
 saunafs_master_daemon kill
 
 saunafs_make_conf_for_shadow 0
 saunafs_make_conf_for_master 1
 saunafs_master_daemon reload
+
+# Let the activation guard expire; this test isolates busy-replica discovery.
+wait_for_promotion_version_window "$ERROR_DIR/syslog.log" "$promotion_log_offset"
 
 # Withhold inventory credits while allowing chunk-location queries through.
 get_next_port_number proxy_port
