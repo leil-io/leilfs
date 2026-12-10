@@ -218,10 +218,12 @@ wait "${legacy_pid}" 2>/dev/null || true
 # real inventories and the activation guard, so neither explains a later refusal.
 saunafs_master_n 1 start
 assert_eventually 'saunafs_shadow_synchronized 1'
+promotion_log_offset=$(wc -c < "${ERROR_DIR}/syslog.log")
 saunafs_master_daemon kill
 saunafs_make_conf_for_shadow 0
 saunafs_make_conf_for_master 1
 saunafs_master_daemon reload
+wait_for_promotion_version_window "${ERROR_DIR}/syslog.log" "${promotion_log_offset}"
 assert_part_count "${target_dir}/full" "${parts_per_chunk}"
 assert_part_count "${target_dir}/degraded" "${parts_per_chunk}"
 assert_files_equal "${original}" "${observer_dir}/full"

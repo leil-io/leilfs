@@ -3570,6 +3570,7 @@ static void matoclserv_fuse_truncate(matoclserventry *eptr, PacketHeader header,
 	struct TruncState {
 		ChunkMutationDiscovery discovery;
 		bool discoveryRequired = false;
+		bool promotionWait = false;  ///< Activation deadline refused this attempt.
 		TruncPhase phase = TruncPhase::kError;
 		uint32_t type = 0;
 		uint64_t chunkId = 0;
@@ -3605,11 +3606,13 @@ static void matoclserv_fuse_truncate(matoclserventry *eptr, PacketHeader header,
 			truncState->lockId = reqLockId;
 		}
 		truncState->discoveryRequired = false;
+		truncState->promotionWait = false;
 		if (!isEnd) {
 			ctx.setChunkMutationCheck([truncState](const ChunkMutationPlan &plan) {
 				const auto status =
 				    matocsserv_check_mutation_discovery(plan, truncState->discovery);
-				truncState->discoveryRequired = status != SAUNAFS_STATUS_OK;
+				truncState->discoveryRequired = status == SAUNAFS_ERROR_NOCHUNKSERVERS;
+				truncState->promotionWait = status == SAUNAFS_ERROR_NOTDONE;
 				return status;
 			});
 		}
@@ -3647,7 +3650,9 @@ static void matoclserv_fuse_truncate(matoclserventry *eptr, PacketHeader header,
 		// In case of SAUNAFS_ERROR_NOTPOSSIBLE we have to tell the client to write the
 		// chunk before truncating (new client truncating an xor/ec chunk does it itself).
 		if (st == SAUNAFS_ERROR_NOTPOSSIBLE && !isEnd) {
-			if (truncState->discoveryRequired) { return SAUNAFS_ERROR_NOTDONE; }
+			if (truncState->discoveryRequired || truncState->promotionWait) {
+				return SAUNAFS_ERROR_NOTDONE;
+			}
 			uint8_t chunkOperationPending;
 			st = gFSOperations->writeChunk(context, ctx, inode, truncState->length / SFSCHUNKSIZE,
 			                               &truncState->lockId, &truncState->chunkId,
@@ -3714,6 +3719,8 @@ static void matoclserv_fuse_truncate(matoclserventry *eptr, PacketHeader header,
 
 	auto sendTruncateReply = [eptr, serializer, messageId, inode, truncState, allowDefer, header,
 	                          request](uint8_t replyStatus) {
+		// LOCKED retries do not consume the existing mount's truncate retry budget.
+		if (truncState->promotionWait) { replyStatus = SAUNAFS_ERROR_LOCKED; }
 		if (truncState->discoveryRequired) {
 			if (allowDefer &&
 			    matoclserv_defer_chunk_location_wait(eptr, truncState->discovery.chunkId, header,
@@ -4899,6 +4906,7 @@ static void matoclserv_fuse_write_chunk(matoclserventry *eptr, PacketHeader head
 	struct WriteChunkState {
 		ChunkMutationDiscovery discovery;
 		bool discoveryRequired = false;
+		bool promotionWait = false;  ///< Activation deadline refused this attempt.
 		uint64_t chunkId = 0;
 		// Lock created by an earlier replay attempt. This remains valid input state,
 		// unlike chunkId, which is output from the current attempt only.
@@ -4928,9 +4936,11 @@ static void matoclserv_fuse_write_chunk(matoclserventry *eptr, PacketHeader head
 		// Reset the previous attempt's outputs so a failed replay cannot leak them
 		// into the error handling below; retainedChunkId alone survives (see above).
 		wc->discoveryRequired = false;
+		wc->promotionWait = false;
 		ctx.setChunkMutationCheck([wc](const ChunkMutationPlan &plan) {
 			const auto status = matocsserv_check_mutation_discovery(plan, wc->discovery);
-			wc->discoveryRequired = status != SAUNAFS_STATUS_OK;
+			wc->discoveryRequired = status == SAUNAFS_ERROR_NOCHUNKSERVERS;
+			wc->promotionWait = status == SAUNAFS_ERROR_NOTDONE;
 			return status;
 		});
 		auto clearCheck = makeLambdaGuard([&ctx] { ctx.setChunkMutationCheck({}); });
@@ -4999,7 +5009,12 @@ static void matoclserv_fuse_write_chunk(matoclserventry *eptr, PacketHeader head
 	                            receivedData](uint8_t errorStatus) {
 		releaseRetainedWriteLock();
 
-		if (errorStatus == SAUNAFS_ERROR_LOCKED && wc->chunkId != 0) {
+		// LOCKED retries do not consume the existing mount's write retry budget.
+		// No actual chunk lock exists here, so do not wait for an unlock notification.
+		if (wc->promotionWait && errorStatus == SAUNAFS_ERROR_NOTDONE) {
+			errorStatus = SAUNAFS_ERROR_LOCKED;
+		}
+		if (errorStatus == SAUNAFS_ERROR_LOCKED && wc->chunkId != 0 && !wc->promotionWait) {
 			// The chunk is locked, so we need to add this client to the wait-for-unlock
 			// list. LOCKED without a chunk id means an active bulk operation fenced the
 			// write, not a chunk lock; no unlock notice will ever fire for it, so
@@ -5011,7 +5026,7 @@ static void matoclserv_fuse_write_chunk(matoclserventry *eptr, PacketHeader head
 		// one that is writable but below the configured redundancy level.
 		if ((errorStatus == SAUNAFS_ERROR_NOCHUNKSERVERS ||
 		     errorStatus == SAUNAFS_ERROR_CHUNKLOST) &&
-		    allowDefer && wc->chunkId > 0 &&
+		    !wc->promotionWait && allowDefer && wc->chunkId > 0 &&
 		    matoclserv_defer_chunk_location_wait(
 		        eptr, wc->chunkId, header, receivedData,
 		        wc->discoveryRequired ? wc->discovery : ChunkMutationDiscovery{})) {
@@ -8788,6 +8803,7 @@ int matoclserv_iolimits_reload() {
 }
 
 void matoclserv_become_master() {
+	matocsserv_start_promotion_mutation_guard();
 	// Client sessions are accepted right away: operations on chunks whose
 	// copies are not re-registered yet are held back individually and
 	// resolved through on-demand chunk-location queries (see

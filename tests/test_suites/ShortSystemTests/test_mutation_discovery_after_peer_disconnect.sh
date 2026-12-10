@@ -45,10 +45,13 @@ original_version=$(chunk_version)
 # Promotion makes an in-place write require a version change and discovery.
 saunafs_master_n 1 start
 assert_eventually 'saunafs_shadow_synchronized 1'
+promotion_log_offset=$(wc -c < "${ERROR_DIR}/syslog.log")
 saunafs_master_daemon kill
 saunafs_make_conf_for_shadow 0
 saunafs_make_conf_for_master 1
 saunafs_master_daemon reload
+# Observe discovery behavior after the separately tested activation window.
+wait_for_promotion_version_window "${ERROR_DIR}/syslog.log" "${promotion_log_offset}"
 assert_eventually_equals 'echo 1' "count_registered_parts '$target_file'"
 
 # Observe when the master replies to the mount's write request.
