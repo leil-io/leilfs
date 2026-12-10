@@ -22,6 +22,7 @@
 
 #include "common/platform.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -41,6 +42,31 @@ struct matocsserventry;
 
 struct csdbentry;
 struct ChunkMutationPlan;
+
+/// One bounded window per master activation; peer arrivals never extend it.
+class PromotionMutationGuard {
+public:
+	/// @param duration Fixed refusal interval for this activation.
+	/// @param firstNewChunkId Next ID at activation; 0 if allocation is not monotonic.
+	/// @param now Time the master becomes active.
+	void start(std::chrono::seconds duration, uint64_t firstNewChunkId,
+	           SteadyTimePoint now = SteadyClock::now()) {
+		deadline_ = now + duration;
+		firstNewChunkId_ = firstNewChunkId;
+	}
+
+	/// Blocks version moves and initial EC truncates for chunks predating activation.
+	/// @param plan Proposed mutation, including failed plans.
+	/// @param now Monotonic time at admission.
+	bool blocks(const ChunkMutationPlan &plan, SteadyTimePoint now = SteadyClock::now()) const;
+
+private:
+	SteadyTimePoint deadline_{};
+	uint64_t firstNewChunkId_ = 0;  ///< Newer IDs cannot have pre-activation replicas.
+};
+
+/// Starts the fixed window once on startup or promotion, before serving clients.
+void matocsserv_start_promotion_mutation_guard();
 
 /// Discovery confirmation belongs to one deferred mutation, not every stored chunk.
 struct ChunkMutationDiscovery {
@@ -63,7 +89,8 @@ struct ChunkMutationDiscovery {
 /// @param plan The proposed write or truncate, including failed plans.
 /// @param[in,out] discovery Request confirmation, reset if a new query is required.
 /// @return SAUNAFS_STATUS_OK if discovery is unnecessary or confirmed;
-///         SAUNAFS_ERROR_NOCHUNKSERVERS if it is still required.
+///         SAUNAFS_ERROR_NOCHUNKSERVERS if it is still required;
+///         SAUNAFS_ERROR_NOTDONE during the promotion mutation window.
 uint8_t matocsserv_check_mutation_discovery(const ChunkMutationPlan &plan,
                                             ChunkMutationDiscovery &discovery);
 

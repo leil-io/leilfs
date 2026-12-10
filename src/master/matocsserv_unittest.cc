@@ -74,6 +74,84 @@ std::vector<uint64_t> makeChunkIds(size_t count) {
 
 }  // namespace
 
+TEST(PromotionMutationGuardTest, RefusesVersionMovesUntilFixedDeadline) {
+	PromotionMutationGuard guard;
+	const SteadyTimePoint start = SteadyTimePoint{} + std::chrono::seconds(100);
+	ChunkMutationPlan plan;
+	plan.chunkId = plan.targetChunkId = 17;
+	plan.chunkVersion = 3;
+	plan.targetVersion = 4;
+	EXPECT_FALSE(guard.blocks(plan, start));
+	guard.start(std::chrono::seconds(15), 18, start);
+	EXPECT_TRUE(guard.blocks(plan, start + std::chrono::seconds(14)));
+	EXPECT_FALSE(guard.blocks(plan, start + std::chrono::seconds(15)));
+}
+
+TEST(PromotionMutationGuardTest, LeavesCreatesLocksAndFailuresAloneButProtectsECZeroing) {
+	PromotionMutationGuard guard;
+	const SteadyTimePoint start = SteadyTimePoint{} + std::chrono::seconds(100);
+	guard.start(std::chrono::seconds(15), 18, start);
+	ChunkMutationPlan plan;
+	plan.targetChunkId = 17;
+	plan.targetVersion = 1;
+	EXPECT_FALSE(guard.blocks(plan, start));
+	plan.chunkId = 17;
+	plan.chunkVersion = 1;
+	EXPECT_FALSE(guard.blocks(plan, start));
+	plan.status = SAUNAFS_ERROR_LOCKED;
+	EXPECT_FALSE(guard.blocks(plan, start));
+	plan.status = SAUNAFS_ERROR_NOTPOSSIBLE;
+	EXPECT_TRUE(guard.blocks(plan, start));
+	EXPECT_FALSE(guard.blocks(plan, start + std::chrono::seconds(15)));
+}
+
+TEST(PromotionMutationGuardTest, AllowsNewChunksToChangeVersionAndTruncateDuringTheWindow) {
+	PromotionMutationGuard guard;
+	const SteadyTimePoint start = SteadyTimePoint{} + std::chrono::seconds(100);
+	guard.start(std::chrono::seconds(15), 18, start);
+	ChunkMutationPlan plan;
+	plan.chunkVersion = 1;
+	plan.targetVersion = 2;
+	// Test the first new ID and a later one, after their creation has completed.
+	for (uint64_t id : {uint64_t{18}, uint64_t{19}}) {
+		plan.chunkId = plan.targetChunkId = id;
+		plan.status = SAUNAFS_STATUS_OK;
+		EXPECT_FALSE(guard.blocks(plan, start));
+		plan.status = SAUNAFS_ERROR_NOTPOSSIBLE;
+		EXPECT_FALSE(guard.blocks(plan, start));
+	}
+}
+
+TEST(PromotionMutationGuardTest, ProtectsFormerlyNewChunksAfterAnotherActivation) {
+	PromotionMutationGuard guard;
+	const SteadyTimePoint start = SteadyTimePoint{} + std::chrono::seconds(100);
+	ChunkMutationPlan plan;
+	plan.chunkId = plan.targetChunkId = 18;
+	plan.chunkVersion = 1;
+	plan.targetVersion = 2;
+	guard.start(std::chrono::seconds(15), 18, start);
+	EXPECT_FALSE(guard.blocks(plan, start));
+
+	// Another promotion must protect chunks created under the previous master.
+	const auto nextActivation = start + std::chrono::seconds(30);
+	guard.start(std::chrono::seconds(15), 19, nextActivation);
+	EXPECT_TRUE(guard.blocks(plan, nextActivation));
+	EXPECT_FALSE(guard.blocks(plan, nextActivation + std::chrono::seconds(15)));
+}
+
+TEST(PromotionMutationGuardTest, KeepsProtectionWhenIdsAreNotMonotonic) {
+	PromotionMutationGuard guard;
+	const SteadyTimePoint start = SteadyTimePoint{} + std::chrono::seconds(100);
+	guard.start(std::chrono::seconds(15), 0, start);
+	ChunkMutationPlan plan;
+	plan.chunkId = plan.targetChunkId = 18;
+	plan.chunkVersion = 1;
+	plan.targetVersion = 2;
+	EXPECT_TRUE(guard.blocks(plan, start));
+	plan.status = SAUNAFS_ERROR_NOTPOSSIBLE;
+	EXPECT_TRUE(guard.blocks(plan, start));
+}
+
 TEST(MatocsservChunkQuerySplitTests, EmptyInputProducesNoPackets) {
 	EXPECT_TRUE(matocsserv_split_chunk_query_ids({}).empty());
 }

@@ -30,10 +30,13 @@ dd if=/dev/zero of="$TEMP_DIR/expected" bs=4096 count=1 conv=notrunc status=none
 # Promote a synchronized shadow so the existing chunk needs a version change.
 saunafs_master_n 1 start
 assert_eventually 'saunafs_shadow_synchronized 1'
+promotion_log_offset=$(wc -c < "${ERROR_DIR}/syslog.log")
 saunafs_master_daemon kill
 saunafs_make_conf_for_shadow 0
 saunafs_make_conf_for_master 1
 saunafs_master_daemon reload
+# Observe discovery behavior after the separately tested activation window.
+wait_for_promotion_version_window "${ERROR_DIR}/syslog.log" "${promotion_log_offset}"
 assert_eventually_equals 'echo 1' "count_registered_parts '$target_file'"
 
 # Route the mount through a packet observer to detect any reply to the write.

@@ -45,6 +45,7 @@
 #include "common/massert.h"
 #include "common/network_address.h"
 #include "common/random.h"
+#include "common/server_connection.h"
 #include "common/sockets.h"
 #include "config/cfg.h"
 #include "devtools/request_log.h"
@@ -539,13 +540,15 @@ void masterconn_reload(void) {
 		connection.sendConfig();
 	}
 
-	uint32_t reconnectionDelay = cfg_getuint32("MASTER_RECONNECTION_DELAY", 5);
+	uint32_t reconnectionDelay = cfg_getuint32("MASTER_RECONNECTION_DELAY",
+	                                           kDefaultChunkserverMasterReconnectionDelaySeconds);
 	eventloop_timechange(gReconnectHook, TIMEMODE_RUN_LATE, reconnectionDelay, 0);
 }
 
 int masterconn_init(void) {
 	// Read the configuration
-	uint32_t reconnectionDelay = cfg_getuint32("MASTER_RECONNECTION_DELAY", 5);
+	uint32_t reconnectionDelay = cfg_getuint32("MASTER_RECONNECTION_DELAY",
+	                                           kDefaultChunkserverMasterReconnectionDelaySeconds);
 	gMasterHost = cfg_getstring("MASTER_HOST", "sfsmaster");
 	gMasterPort = cfg_getstring("MASTER_PORT", "9420");
 	std::string clusterId = cfg_getstring("CLUSTER_ID", "default");

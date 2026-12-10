@@ -8,7 +8,8 @@ FILE_COUNT=${FILE_COUNT:-100}
 FILE_SIZE=${FILE_SIZE:-262144}
 REGISTRATION_CHUNKS_PER_SECOND=5
 PROBE_COUNT=10
-MAX_PROBE_SECONDS=15
+MAX_READ_PROBE_SECONDS=15
+MAX_PROBE_SECONDS=30
 
 # Keep background repair from concealing parts missed by the write.
 master_extra_config="CHUNK_REGISTRATION_CHUNKS_PER_SECOND = ${REGISTRATION_CHUNKS_PER_SECOND}"
@@ -112,6 +113,11 @@ for probe_file in "${read_targets[@]}"; do
 		assert_success file-validate "$probe_file"
 done
 
+# Reads must recover promptly even though writes include the activation window.
+read_probe_ms=$(( ($(date +%s%N) - probe_start_ns) / 1000000 ))
+assert_less_than "${read_probe_ms}" "$((MAX_READ_PROBE_SECONDS * 1000))"
+echo "PROMOTION_READ_PROBE_MS: ${read_probe_ms}"
+
 # Overwrite existing chunks whose known EC parts are still insufficient.
 for probe_file in "${write_targets[@]}"; do
 	MESSAGE="writing to $(basename "$probe_file") while its parts re-register" \
@@ -143,8 +149,8 @@ echo "PROMOTION_IO_PROBE_MS: $probe_ms for $PROBE_COUNT reads," \
 # the original inventory is still incomplete.
 assert_less_than "$copies_at_probe" "$FILE_COUNT"
 
-# Bound latency and require no new placement failures, so retries cannot
-# hide unavailable capacity during registration.
+# Include the activation window in the total bound; preserve the separate read
+# bound and reject placement failures that retries could otherwise conceal.
 assert_less_than "$probe_ms" "$((MAX_PROBE_SECONDS * 1000))"
 placement_errors_after=$(grep -c 'No chunk servers' "$syslog_file" | cat)
 MESSAGE="client IO must not fall back to the retry loop during a failover" \

@@ -52,6 +52,7 @@
 #include "common/output_packet.h"
 #include "common/random.h"
 #include "common/saunafs_version.h"
+#include "common/server_connection.h"
 #include "common/slice_traits.h"
 #include "common/sockets.h"
 #include "common/time_utils.h"
@@ -1659,8 +1660,38 @@ bool ChunkMutationDiscovery::requiresQuery(const ChunkMutationPlan &plan, bool i
 	return true;
 }
 
+// Allow three default retry periods for promptly detected failovers. This is
+// not a bound on failure detection, connection attempts, or configured overrides.
+static constexpr auto kPromotionVersionChangeDelay =
+    std::chrono::seconds(3 * kDefaultChunkserverMasterReconnectionDelaySeconds);
+static PromotionMutationGuard gPromotionMutationGuard;
+
+bool PromotionMutationGuard::blocks(const ChunkMutationPlan &plan, SteadyTimePoint now) const {
+	if (now >= deadline_ || plan.chunkId == 0) { return false; }
+	if (firstNewChunkId_ != 0 && plan.chunkId >= firstNewChunkId_) { return false; }
+	if (plan.status == SAUNAFS_ERROR_NOTPOSSIBLE) { return true; }
+	return plan.status == SAUNAFS_STATUS_OK && plan.targetChunkId == plan.chunkId &&
+	       plan.targetVersion > plan.chunkVersion;
+}
+
+void matocsserv_start_promotion_mutation_guard() {
+	if (gChunkOperations->requestsChunkserverIdentity()) { return; }
+	// IDs allocated after activation have no old replicas waiting to reconnect.
+	const uint64_t firstNewChunkId =
+	    gChunkIdGenerator->isStrictlyMonotonic() ? chunk_get_next_id() : 0;
+	gPromotionMutationGuard.start(kPromotionVersionChangeDelay, firstNewChunkId);
+	safs::log_info("existing-chunk version changes held for {} s after master activation",
+	               kPromotionVersionChangeDelay.count());
+}
+
 uint8_t matocsserv_check_mutation_discovery(const ChunkMutationPlan &plan,
                                             ChunkMutationDiscovery &discovery) {
+	// Refuse before starting mutation discovery so this bounded wait cannot
+	// consume the mount's last ordinary retry before a LOCKED response arrives.
+	if (!gChunkOperations->requestsChunkserverIdentity() && gPromotionMutationGuard.blocks(plan)) {
+		return SAUNAFS_ERROR_NOTDONE;
+	}
+
 	// Ending the last inventory cannot confirm an unanswered attempt. Refuse
 	// that request conservatively; a fresh request uses the current inventory.
 	const bool unanswered = discovery.chunkId != 0 && !discovery.complete;

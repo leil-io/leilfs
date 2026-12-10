@@ -392,6 +392,17 @@ Deletion limits are defined as 'soft' and 'hard' limit. When number of chunks
 to delete increases from loop to loop then current limit can be temporary
 increased above soft limit, but never above hard limit.
 
+After startup or promotion, existing-chunk version increases and initial
+client-assisted EC truncates receive LOCKED for three default chunkserver retry
+periods (currently 15 seconds). The fixed window is not extended by
+reconnections, and these replies do not consume the mount's normal I/O retry
+budget. With sequential chunk IDs, chunks created after activation are exempt,
+including later writes and truncates. Reads follow normal admission rules;
+after the window, redundancy and discovery checks apply normally. A longer configured
+reconnection delay, MASTER_TIMEOUT-based failure detection, or slow connections
+can leave late parts stale. Transport and storage errors retain normal retry
+limits.
+
 == REPORTING BUGS
 
 Report bugs to the GitHub repository <https://github.com/leil-io/leilfs> as an
