@@ -1,7 +1,8 @@
 timeout_set '1 minute'
 
 # Refresh capacity after an initial zero-space report while pull credits are
-# held. Allocation and repair can proceed before the inventory is complete.
+# held. Allocation and repair can proceed before the inventory is complete;
+# repair asks the chunkserver instead of copying a replica it still holds.
 
 CHUNKSERVERS=2 \
 	MOUNTS=1 \
@@ -27,6 +28,7 @@ release_marker="$TEMP_DIR/release-registration-credits"
 end_marker="$TEMP_DIR/registration-ended"
 maintenance_marker="$TEMP_DIR/maintenance-loops-completed"
 repair_marker="$TEMP_DIR/repair-request-during-registration"
+query_marker="$TEMP_DIR/location-query-during-registration"
 proxy_log="$TEMP_DIR/registration-space-proxy.log"
 
 python3 "${SOURCE_DIR}/tests/tools/registration_space_proxy.py" \
@@ -34,7 +36,7 @@ python3 "${SOURCE_DIR}/tests/tools/registration_space_proxy.py" \
 	--zero-marker "$zero_marker" --space-marker "$space_marker" \
 	--release-marker "$release_marker" --end-marker "$end_marker" \
 	--client-port "${info[matocl]}" --maintenance-marker "$maintenance_marker" \
-	--repair-marker "$repair_marker" >"$proxy_log" 2>&1 &
+	--repair-marker "$repair_marker" --query-marker "$query_marker" >"$proxy_log" 2>&1 &
 proxy_pid=$!
 trap 'kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" 2>/dev/null || true' EXIT
 
@@ -44,7 +46,6 @@ assert_eventually 'test -f "$zero_marker"'
 
 MESSAGE='disk space must refresh while pull credits are held' \
 	assert_eventually 'test -f "$space_marker"' '10 seconds'
-assert_equals 1 "$(count_registered_parts "$seed")"
 
 new_file="$data_dir/created_during_registration"
 FILE_SIZE=4K assert_success file-generate "$new_file"
@@ -54,13 +55,17 @@ assert_eventually_equals 'echo 2' "count_registered_parts '$new_file'"
 MESSAGE='new-chunk allocation must precede registration completion' \
 	assert_failure test -f "$end_marker"
 
-# Wait for maintenance to try repairing the seed while its existing replica
+# Wait for maintenance to consider the seed while its existing replica
 # remains physically present but unreported by the returning chunkserver.
 assert_eventually 'test -f "$maintenance_marker"' '15 seconds'
 
-MESSAGE='background repair must remain active while pull inventory is held' \
-	assert_eventually 'test -f "$repair_marker"' '15 seconds'
-assert_equals 1 "$(count_registered_parts "$seed")"
+# Repair stays active: it asks the returning chunkserver, which reports the
+# replica, so no copy is needed while the inventory is held.
+MESSAGE='background repair must query the chunkserver while pull inventory is held' \
+	assert_eventually 'test -f "$query_marker"' '15 seconds'
+assert_eventually_equals 'echo 2' "count_registered_parts '$seed'"
+MESSAGE='repair must not copy a replica the returning chunkserver holds' \
+	assert_failure test -f "$repair_marker"
 
 # Release credits and verify inventory convergence and existing data.
 touch "$release_marker"

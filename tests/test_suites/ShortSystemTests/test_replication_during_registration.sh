@@ -1,8 +1,8 @@
 timeout_set '2 minutes'
 
-# A and B hold goal-2 files; C is an empty spare. Observe extra copies on C
-# while B registers, and require repair when B cannot cover the shortfall.
-# Temporary over-replication is allowed; contents and final goals must hold.
+# A and B hold goal-2 files; C is an empty spare. While B registers, repair
+# asks B before copying, so C receives no copy of a file B already holds.
+# Repair must still copy to C when B cannot cover the shortfall.
 
 FILE_COUNT=10
 disconnect_delay=$(timeout_rescale_seconds 180)
@@ -154,12 +154,13 @@ MESSAGE='the disconnect grace must still be active during the inventory hold' \
 assert_success kill -0 "${proxy_pid}"
 assert_failure test -f "${end_marker}"
 
-# Record redundant copies on C for diagnostics; they are an accepted cost
-# of allowing repair to proceed during incomplete registration.
+# B's answers show its unreported copies, so repair must not duplicate them on C.
 copies_during_registration=$(normal_chunks_on_spare)
 echo "REPAIR_WHILE_B_REGISTERING: normal_copies_on_C=${copies_during_registration}," \
 	"elapsed=${elapsed}s"
 saunafs fileinfo "${data_dir}/file_0" "${urgent_file}"
+MESSAGE='repair must not copy replicas that B holds but has not reported' \
+	assert_equals 0 "${copies_during_registration}"
 
 # Allow maintenance to remove extra copies, then inspect inventory before reads.
 touch "${release_marker}"

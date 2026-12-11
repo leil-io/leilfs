@@ -18,12 +18,14 @@ from registration_space_proxy import (
     SAU_CSTOMA_REGISTER_SPACE,
     SAU_MATOCS_REGISTER_CHUNKS_CREDIT,
     SAU_MATOCS_REGISTER_CHUNKS_START,
+    SAU_MATOCS_QUERY_CHUNKS,
     SAU_MATOCS_REPLICATE_CHUNK,
     maintenance_loop_end,
 )
 
 
 SAU_CSTOMA_REGISTER_CHUNKS = 1000 + 101
+SAU_CSTOMA_QUERY_CHUNKS = 1000 + 181
 
 
 def proxy_connection(chunkserver, master, args, fallback):
@@ -76,10 +78,13 @@ def proxy_connection(chunkserver, master, args, fallback):
                     continue
                 if packet_type == SAU_MATOCS_REPLICATE_CHUNK and not released:
                     signal(args.repair_marker)
+                if packet_type == SAU_MATOCS_QUERY_CHUNKS and args.query_marker and not released:
+                    signal(args.query_marker)
                 chunkserver.sendall(wire)
                 continue
 
-            if not released:
+            # A chunkserver sends query answers ahead of queued inventory packets.
+            if not released and packet_type != SAU_CSTOMA_QUERY_CHUNKS:
                 if packet_type == SAU_CSTOMA_REGISTER_CHUNKS:
                     saw_chunks = True
                     if registration_contains_chunk(payload, args.target_chunk):
@@ -114,6 +119,7 @@ def main():
         "ready", "space", "opening", "bulk", "maintenance", "credit", "repair", "release", "end"
     ):
         parser.add_argument(f"--{name}-marker", required=True)
+    parser.add_argument("--query-marker")
     args = parser.parse_args()
 
     with socket.socket() as listener:
