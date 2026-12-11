@@ -266,12 +266,30 @@ chunkservers that support queries must still answer successfully. Extra copies
 reported at an older version follow normal stale-copy cleanup. Mutations below
 the full goal can wait until the legacy inventories finish. A large or stalled
 registration can exhaust client retries.
++
+Background repair queries registering chunkservers in the same way before it
+copies a missing part. When the answers confirm that the part exists, repair
+does not copy it, and a registering chunkserver receives a copy only after it
+confirmed that it holds no other part of that chunk. Without a complete answer,
+repair can still copy the part to a chunkserver that finished registering, which
+may create an extra copy of a part that was only unreported. It avoids
+chunkservers whose inventories are incomplete, and if no other chunkserver fits,
+it waits for a later complete answer or for those inventories to finish. While
+any inventory is incomplete, parts on disks marked for removal still move, but
+only to chunkservers that finished registering. Ordinary balancing between
+chunkservers waits until all inventories complete.
 
 *ON_DEMAND_CHUNK_QUERY_LIMIT*:: Maximum number of chunk ids being resolved by
 on-demand queries at the same time (default is 10000). Setting it to 0 disables
 queries. When the limit is reached, reads use currently known locations.
 Mutations that still require discovery fail with a retryable error before
-changing versions.
+changing versions. When queries are enabled, background repair uses a
+quarter of this limit, and at least one query. When that share is in use, a
+chunk one failure from loss does not wait for a query: when the chunk loop
+plans its repair, it may copy the part to chunkservers that finished
+registering, as without a complete answer. Other repairs wait for a later
+pass. With queries disabled, repair avoids chunkservers whose inventories
+are incomplete.
 +
 For memory safety, at most 100000 client operations may be deferred across
 all queries. Reaching this cap uses the same read fallback and mutation refusal

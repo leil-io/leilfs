@@ -115,6 +115,38 @@ function count_registered_parts() {
 	saunafs fileinfo "${path}" 2>/dev/null | awk '$1 == "copy" { parts++ } END { print parts + 0 }'
 }
 
+# check_file_chunk_inventory <path> <expected_chunks> <parts_per_chunk>
+# Check each chunk independently without reads or on-demand discovery.
+function check_file_chunk_inventory() {
+	local fileinfo
+	fileinfo=$(saunafs fileinfo "${1}") || return 1
+
+	awk -v expected_chunks="${2}" -v expected_parts="${3}" '
+		BEGIN { chunks = 0 }
+		function check_chunk() {
+			if (chunks > 0 && parts != expected_parts) {
+				printf "chunk %d: expected %d parts, found %d\n", \
+					chunks - 1, expected_parts, parts > "/dev/stderr"
+				failed = 1
+			}
+		}
+		$1 == "chunk" {
+			check_chunk()
+			if ($2 != chunks ":") { failed = 1 }
+			chunks++
+			parts = 0
+		}
+		$1 == "copy" { parts++ }
+		END {
+			check_chunk()
+			if (chunks != expected_chunks) {
+				printf "expected %d chunks, found %d\n", expected_chunks, chunks > "/dev/stderr"
+				failed = 1
+			}
+			exit failed
+		}' <<< "${fileinfo}"
+}
+
 # Wait for the current process's pull inventory, not just advertised capacity.
 function wait_for_chunkserver_pull_registration() {
 	local id="$1" pid

@@ -648,6 +648,42 @@ TEST_F(MatocsservInventoryTest, UnansweredDiscoveryStillAllowsNewAllocation) {
 	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
 }
 
+TEST_F(MatocsservInventoryTest, RepairDestinationsFollowTheRegisteringPeerPolicy) {
+	auto *complete = connect(kFirstVersionWithPullChunkRegistration, true);
+	auto *registering = connect(kFirstVersionWithPullChunkRegistration, true);
+	for (auto *server : {complete, registering}) {
+		// Pull peers report capacity before their inventories finish.
+		auto packet = cstoma::registerSpace::build(1ULL << 30, 100ULL << 30, 0, 0, 0, 0);
+		removeHeaderInPlace(packet);
+		matocsserv_sau_register_space(server, packet);
+	}
+	end(complete);
+	ASSERT_TRUE(matocsserv_has_incomplete_chunk_registration());
+
+	const auto destinations = [](RegisteringReplicationDestinations policy, int &unavailable) {
+		std::vector<matocsserventry *> servers;
+		int totalMatching = 0;
+		int returnedMatching = 0;
+		matocsserv_getservers_lessrepl(MediaLabel::kWildcard, kFirstECVersion, 10, {}, servers,
+		                               totalMatching, returnedMatching, unavailable, policy);
+		std::sort(servers.begin(), servers.end());
+		return servers;
+	};
+	auto both = std::vector<matocsserventry *>{complete, registering};
+	std::sort(both.begin(), both.end());
+
+	int unavailable = -1;
+	EXPECT_EQ(destinations(RegisteringReplicationDestinations::kAllowed, unavailable), both);
+	EXPECT_EQ(unavailable, 0);
+	// A peer that answered the chunk's query is a safe destination.
+	EXPECT_EQ(destinations(RegisteringReplicationDestinations::kQueryableOnly, unavailable), both);
+	EXPECT_EQ(unavailable, 0);
+	// Without an answer, the registering peer is treated like a busy one.
+	EXPECT_EQ(destinations(RegisteringReplicationDestinations::kExcluded, unavailable),
+	          std::vector<matocsserventry *>{complete});
+	EXPECT_EQ(unavailable, 1);
+}
+
 TEST_F(MatocsservInventoryTest, IdentityRegistrationDoesNotRequireAnInventory) {
 	static_cast<InventoryOperations *>(gChunkOperations.get())->identity = true;
 	auto *server = connect(kFirstVersionWithChunkserverIdentity);
@@ -679,7 +715,8 @@ private:
 	Goal goal_;
 };
 
-/// Chunk 17 has one registered copy and a two-copy goal.
+/// Background repair of chunk 17, which wants two copies and has one on a chunkserver that
+/// finished registering, while other chunkservers are still sending their inventories.
 class RepairDiscoveryTest : public MatocsservInventoryTest {
 protected:
 	void SetUp() override {
@@ -743,6 +780,49 @@ protected:
 			if (header.type == type) { matching.push_back(std::move(packet)); }
 		}
 		return matching;
+	}
+
+	/// Generation of the location query this chunkserver received. Returns 0 if none.
+	static uint64_t queried(matocsserventry *server) {
+		auto packets = packetsOfType(server, SAU_MATOCS_QUERY_CHUNKS);
+		if (packets.empty()) { return 0; }
+		EXPECT_EQ(packets.size(), 1U);
+		removeHeaderInPlace(packets.front());
+		uint64_t generation = 0;
+		std::vector<uint64_t> ids;
+		matocs::queryChunks::deserialize(packets.front(), generation, ids);
+		EXPECT_EQ(ids, std::vector<uint64_t>{kChunkId});
+		return generation;
+	}
+
+	static std::size_t replications(matocsserventry *server) {
+		return packetsOfType(server, SAU_MATOCS_REPLICATE_CHUNK).size();
+	}
+
+	static void answer(matocsserventry *server, uint64_t generation, bool holdsCopy,
+	                   bool scanned = true) {
+		std::vector<ChunkWithVersionAndType> parts;
+		if (holdsCopy) { parts.push_back({kChunkId, kVersion, ChunkPartType()}); }
+		auto packet = cstoma::queryChunks::build(generation, std::vector<uint64_t>{kChunkId},
+		                                         parts, std::vector<ChunkWithType>{},
+		                                         static_cast<uint8_t>(scanned ? 1 : 0));
+		removeHeaderInPlace(packet);
+		matocsserv_got_querychunks(server, packet);
+	}
+
+	/// Plans repair once and returns the generation of the query sent to @p registering.
+	static uint64_t planAndExpectQuery(matocsserventry *registering) {
+		chunk_test_plan_jobs(kChunkId, kServerCount);
+		matocsserv_flush_chunk_queries();
+		const uint64_t generation = queried(registering);
+		EXPECT_NE(generation, 0U);
+		return generation;
+	}
+
+	static std::size_t knownCopies() {
+		std::vector<ChunkPartLocation> parts;
+		EXPECT_EQ(chunk_get_mutation_parts(kChunkId, kVersion, parts, 255), SAUNAFS_STATUS_OK);
+		return parts.size();
 	}
 
 	static constexpr uint64_t kChunkId = 17;
@@ -889,4 +969,196 @@ TEST_F(LegacyMutationDiscoveryTest, LateOldCopyIsInvalidAndScheduledForDeletion)
 	EXPECT_EQ(packetsOfType(legacy, SAU_MATOCS_DELETE_CHUNK).size(), 1U);
 	chunk_got_delete_status(legacy, kChunkId, {}, SAUNAFS_STATUS_OK);
 	EXPECT_FALSE(chunk_get_part_state(legacy, kChunkId, {}, stale));
+}
+
+TEST_F(RepairDiscoveryTest, UnreportedCopyCancelsTheRepair) {
+	auto *registering = peer(false);
+	auto *spare = peer(true);
+	const auto generation = planAndExpectQuery(registering);
+	// The query alone must not start a copy anywhere.
+	EXPECT_EQ(replications(registering) + replications(spare), 0U);
+
+	answer(registering, generation, true);
+	EXPECT_EQ(knownCopies(), 2U);
+	EXPECT_EQ(chunk_test_plan_answered_repairs(kServerCount), 1U);
+	EXPECT_EQ(replications(registering) + replications(spare), 0U);
+}
+
+TEST_F(RepairDiscoveryTest, ConfirmedAbsenceAllowsTheRegisteringChunkserver) {
+	// The registering chunkserver is the only possible destination.
+	auto *registering = peer(false);
+	const auto generation = planAndExpectQuery(registering);
+	EXPECT_EQ(replications(registering), 0U);
+
+	answer(registering, generation, false);
+	EXPECT_EQ(chunk_test_plan_answered_repairs(kServerCount), 1U);
+	EXPECT_EQ(replications(registering), 1U);
+}
+
+TEST_F(RepairDiscoveryTest, InconclusiveAnswerKeepsRegisteringChunkserversOut) {
+	auto *registering = peer(false);
+	auto *spare = peer(true);
+	const auto generation = planAndExpectQuery(registering);
+
+	// A peer still scanning its disks cannot prove that a part is absent.
+	answer(registering, generation, false, false);
+	EXPECT_EQ(chunk_test_plan_answered_repairs(kServerCount), 1U);
+	EXPECT_EQ(replications(registering), 0U);
+	EXPECT_EQ(replications(spare), 1U);
+}
+
+TEST_F(RepairDiscoveryTest, ChangedPeersRequireAFreshAnswer) {
+	auto *registering = peer(false);
+	const auto generation = planAndExpectQuery(registering);
+	answer(registering, generation, false);
+
+	// Another chunkserver starts registering after the answer, so it was never asked.
+	auto *late = peer(false);
+	EXPECT_EQ(chunk_test_plan_answered_repairs(kServerCount), 1U);
+	EXPECT_EQ(replications(registering) + replications(late), 0U);
+	matocsserv_flush_chunk_queries();
+	EXPECT_NE(queried(late), 0U);
+}
+
+TEST_F(RepairDiscoveryTest, SteadyStateRepairDoesNotQuery) {
+	auto *spare = peer(true);
+	ASSERT_FALSE(matocsserv_has_incomplete_chunk_registration());
+	chunk_test_plan_jobs(kChunkId, kServerCount);
+	matocsserv_flush_chunk_queries();
+	std::size_t queries = 0;
+	std::size_t copies = 0;
+	for (const auto &packet : matocsserv_test::take_output_packets(spare)) {
+		PacketHeader header;
+		deserializePacketHeader(packet, header);
+		queries += header.type == SAU_MATOCS_QUERY_CHUNKS ? 1 : 0;
+		copies += header.type == SAU_MATOCS_REPLICATE_CHUNK ? 1 : 0;
+	}
+	EXPECT_EQ(queries, 0U);
+	EXPECT_EQ(copies, 1U);
+}
+
+TEST_F(RepairDiscoveryTest, ReplacementQueryAnswerStillWakesRepair) {
+	auto *registering = peer(false);
+	const auto original = planAndExpectQuery(registering);
+	answer(registering, original, false);
+
+	// Replanning must ask again when a new peer joins after the first answer.
+	auto *late = peer(false);
+	ASSERT_EQ(chunk_test_plan_answered_repairs(kServerCount), 1U);
+	matocsserv_flush_chunk_queries();
+	const auto replacement = queried(late);
+	ASSERT_NE(replacement, 0U);
+	EXPECT_EQ(queried(registering), replacement);
+	answer(registering, replacement, false);
+	answer(late, replacement, false);
+
+	// The replacement answer must remain tracked and promptly schedule repair.
+	EXPECT_EQ(chunk_test_plan_answered_repairs(kServerCount), 1U);
+	EXPECT_EQ(replications(registering) + replications(late), 1U);
+}
+
+TEST_F(RepairDiscoveryTest, DisconnectWhileWaitingStillRepairsOntoACompletePeer) {
+	auto *registering = peer(false);
+	auto *spare = peer(true);
+	ASSERT_NE(planAndExpectQuery(registering), 0U);
+	retirePeer(1);
+	// The pre-existing disconnect grace uses whole seconds and a strict expiry.
+	const auto disconnectedAt = eventloop_time();
+	while (eventloop_time() <= disconnectedAt) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		eventloop_updatetime();
+	}
+	EXPECT_EQ(chunk_test_plan_answered_repairs(kServerCount), 1U);
+	EXPECT_EQ(replications(spare), 1U);
+}
+
+TEST_F(RepairDiscoveryTest, InventoryFinishingBeforeQueryFlushDoesNotStrandRepair) {
+	auto *registering = peer(false);
+	auto *spare = peer(true);
+	chunk_test_plan_jobs(kChunkId, kServerCount);
+	end(registering);
+	matocsserv_flush_chunk_queries();
+	EXPECT_EQ(chunk_test_plan_answered_repairs(kServerCount), 1U);
+	EXPECT_EQ(replications(registering) + replications(spare), 1U);
+}
+
+TEST_F(RepairDiscoveryTest, TimedOutDiscoveryStillRepairsOntoACompletePeer) {
+	auto *registering = peer(false);
+	auto *spare = peer(true);
+	ASSERT_NE(planAndExpectQuery(registering), 0U);
+	std::this_thread::sleep_for(std::chrono::milliseconds(
+	    matocsserv_get_on_demand_chunk_query_timeout_ms() + 10));
+	matocsserv_pending_chunk_queries_check();
+	EXPECT_EQ(chunk_test_plan_answered_repairs(kServerCount), 1U);
+	EXPECT_EQ(replications(registering), 0U);
+	EXPECT_EQ(replications(spare), 1U);
+}
+
+TEST_F(RepairDiscoveryTest, UnrelatedRegistrationDoesNotStopMarkedDiskEvacuation) {
+	// One healthy copy on a disk marked for removal, plus an empty completed peer.
+	// The registering peer is unrelated to the evacuation destination.
+	gFSOperations = std::make_unique<TwoCopiesFilesystemOperations>(1);
+	chunk_invalidate_goal_cache();
+	chunk_server_has_chunk(holder, kChunkId, kVersion | 0x80000000U, ChunkPartType());
+	auto *registering = peer(false);
+	auto *spare = peer(true);
+	chunk_test_plan_jobs(kChunkId, kServerCount);
+	EXPECT_EQ(replications(registering), 0U);
+	EXPECT_EQ(replications(spare), 1U);
+}
+
+TEST_F(RepairDiscoveryTest, BusyQueryResultStillAllowsRepairOntoACompletePeer) {
+	auto *registering = peer(false);
+	auto *spare = peer(true);
+	const auto generation = planAndExpectQuery(registering);
+	auto packet = cstoma::queryChunks::build(
+	    generation, std::vector<uint64_t>{kChunkId}, std::vector<ChunkWithVersionAndType>{},
+	    std::vector<ChunkWithType>{{kChunkId, ChunkPartType()}}, uint8_t{1});
+	removeHeaderInPlace(packet);
+	matocsserv_got_querychunks(registering, packet);
+	EXPECT_EQ(chunk_test_plan_answered_repairs(kServerCount), 1U);
+	EXPECT_EQ(replications(registering), 0U);
+	EXPECT_EQ(replications(spare), 1U);
+}
+
+TEST_F(RepairDiscoveryTest, LegacyInventoryDoesNotBlockRepairOntoACompletePeer) {
+	auto *legacy = connect(kFirstVersionWithChunkLocationQuery - 1, true);
+	auto *spare = peer(true);
+	chunk_test_plan_jobs(kChunkId, kServerCount);
+	matocsserv_flush_chunk_queries();
+	EXPECT_EQ(queried(legacy), 0U);
+	EXPECT_EQ(replications(spare), 1U);
+}
+
+TEST_F(RepairDiscoveryTest, UnreadyOnlyDestinationDefersRepairUntilInventoryCompletes) {
+	auto *registering = peer(false);
+	const auto generation = planAndExpectQuery(registering);
+	answer(registering, generation, false, false);
+	EXPECT_EQ(chunk_test_plan_answered_repairs(kServerCount), 1U);
+	EXPECT_EQ(replications(registering), 0U);
+
+	// This exposes the conservative policy's availability cost: even a physically
+	// empty destination remains excluded until its inventory or another query confirms it.
+	end(registering);
+	chunk_test_plan_jobs(kChunkId, kServerCount);
+	EXPECT_EQ(replications(registering), 1U);
+}
+
+TEST_F(RepairDiscoveryTest, EndangeredRepairCanUseACompletePeerWhenQueryShareIsFull) {
+	auto *registering = peer(false);
+	auto *spare = peer(true);
+	const auto queryLimit = matocsserv_get_on_demand_chunk_query_limit();
+	ASSERT_GT(queryLimit, 0U);
+	const auto repairShare = std::max<uint32_t>(1, queryLimit / 4);
+
+	// Other chunks occupy repair's whole share without using any replication
+	// capacity. Chunk 17 still has only one copy and a completed empty destination.
+	for (uint64_t id = 100; id < 100 + repairShare; ++id) {
+		chunk_create_with_goal_counters(id, kVersion, {{1, 1}}, 0, 0);
+		chunk_server_has_chunk(holder, id, kVersion, ChunkPartType());
+		chunk_test_plan_jobs(id, kServerCount);
+	}
+	chunk_test_plan_jobs(kChunkId, kServerCount);
+	EXPECT_EQ(replications(registering), 0U);
+	EXPECT_EQ(replications(spare), 1U);
 }
