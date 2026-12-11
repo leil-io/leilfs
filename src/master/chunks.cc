@@ -2226,8 +2226,8 @@ struct ChunkLocation {
 	}
 };
 
-/// Builds the cached parts a caller's snapshot describes, all VALID at @p version. Every handle
-/// must be a registered, connected chunkserver, and a server and part type pair appears once.
+/// Builds parts at @p version from the snapshot as TDVALID when marked and VALID otherwise.
+/// Handles must name registered, connected chunkservers. Server and part type pairs are unique.
 static int chunk_parts_from_snapshot(uint32_t version, const std::vector<ChunkPartLocation> &parts,
                                      const std::vector<ChunkGoalCounters::GoalCounter> &goals,
                                      ChunkGoalCounters &counters,
@@ -2248,7 +2248,8 @@ static int chunk_parts_from_snapshot(uint32_t version, const std::vector<ChunkPa
 			    return existing.csid == part.server->csid && existing.type == part.partType;
 		    });
 		if (duplicate) { return SAUNAFS_ERROR_EINVAL; }
-		replacement.emplace_back(part.server->csid, ChunkPart::VALID, version, part.partType);
+		const auto state = part.marked ? ChunkPart::TDVALID : ChunkPart::VALID;
+		replacement.emplace_back(part.server->csid, state, version, part.partType);
 	}
 	return SAUNAFS_STATUS_OK;
 }

@@ -1384,7 +1384,7 @@ void matocsserv_sau_chunk_new(matocsserventry *eptr, const std::vector<uint8_t>&
 	sassert(v == cstoma::chunkNew::kECChunks);
 	std::vector<ChunkWithVersionAndType> chunks;
 	cstoma::chunkNew::deserialize(data, chunks);
-	gChunkOperations->serverHasChunks(eptr, chunks);
+	gChunkOperations->newChunks(eptr, chunks);
 }
 
 void matocsserv_error_occurred(matocsserventry *eptr, const uint8_t *data, uint32_t length) {

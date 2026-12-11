@@ -90,6 +90,11 @@ public:
 	                    ChunkPartType chunkType) override;
 	void serverHasChunks(matocsserventry *ptr,
 	                     const std::vector<ChunkWithVersionAndType> &chunks) override;
+
+	/// Calls serverHasChunks with the same entries.
+	/// @see IChunkOperations::newChunks
+	void newChunks(matocsserventry *ptr,
+	               const std::vector<ChunkWithVersionAndType> &chunks) override;
 	void damaged(matocsserventry *ptr, uint64_t chunkid, ChunkPartType chunkType) override;
 	void lost(matocsserventry *ptr, uint64_t chunkid, ChunkPartType chunkType) override;
 	/// Applies damaged() to each entry in order.

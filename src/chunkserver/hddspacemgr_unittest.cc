@@ -55,7 +55,18 @@ protected:
 		gPresentChunkTypes.clear();
 	}
 
+	static constexpr bool kMarked = true;     ///< The report carries the removal mark.
+	static constexpr bool kUnmarked = false;  ///< The report carries no removal mark.
+
+	/// Queues a report of part @p id without the removal mark, found by a disk scan when
+	/// @p fromDiskScan.
 	void enqueue(uint64_t id, bool fromDiskScan) {
+		enqueueReport(id, fromDiskScan ? ChunkReportOrigin::kDiskScan : ChunkReportOrigin::kOther,
+		              kUnmarked);
+	}
+
+	/// Queues a report of part @p id for @p origin, with the removal mark when @p marked.
+	void enqueueReport(uint64_t id, ChunkReportOrigin origin, bool marked) {
 		const auto type = ChunkPartType();
 		{
 			std::lock_guard chunksMapLockGuard(gChunksMapMutex);
@@ -64,7 +75,9 @@ protected:
 				                  std::make_unique<CmrChunk>(id, type, ChunkState::Available));
 			}
 		}
-		hddEnqueueChunkReport(ChunkWithVersionAndType(id, 1, type), fromDiskScan);
+		hddEnqueueChunkReport(
+		    ChunkWithVersionAndType(id, common::combineVersionWithTodelFlag(1, marked), type),
+		    origin);
 	}
 };
 
@@ -146,6 +159,52 @@ TEST_F(NewChunkReportQueueTests, CoalescesAndPartiallyConsumesRuns) {
 
 	hddGetNewChunks(chunks, 1, &fromScan);
 	EXPECT_FALSE(fromScan);
+}
+
+// A metadata server that gets no inventory takes the reports about removal marks: parts that
+// carry the mark, whatever their origin, and every part of a disk whose hdd.cfg state changed,
+// where a part without the mark tells that the mark is gone. Other reports are dropped for good.
+TEST_F(NewChunkReportQueueTests, MarkReportsKeepMarkedPartsAndDiskStateChanges) {
+	enqueueReport(1, ChunkReportOrigin::kDiskScan, kUnmarked);
+	enqueueReport(2, ChunkReportOrigin::kDiskScan, kMarked);
+	enqueueReport(3, ChunkReportOrigin::kOther, kUnmarked);
+	enqueueReport(4, ChunkReportOrigin::kDiskState, kUnmarked);
+	enqueueReport(5, ChunkReportOrigin::kOther, kMarked);
+
+	std::vector<ChunkWithVersionAndType> chunks;
+	hddGetMarkReports(chunks, 5);
+	ASSERT_EQ(chunks.size(), 3U);
+	EXPECT_EQ(chunks[0].id, 2U);
+	EXPECT_TRUE(common::getTodelFlag(chunks[0].version));
+	EXPECT_EQ(chunks[1].id, 4U);
+	EXPECT_FALSE(common::getTodelFlag(chunks[1].version));
+	EXPECT_EQ(chunks[2].id, 5U);
+	EXPECT_TRUE(common::getTodelFlag(chunks[2].version));
+	EXPECT_TRUE(gNewChunks.empty());
+	EXPECT_TRUE(gNewChunkReportOriginRuns.empty());
+}
+
+// A poll looks at no more queued reports than a batch may hold, so a long run of reports to drop
+// takes several polls instead of one long hold of the queue's lock.
+TEST_F(NewChunkReportQueueTests, MarkReportsLookAtOneBatchOfEntriesPerPoll) {
+	for (uint64_t id = 1; id <= 4; ++id) {
+		enqueueReport(id, ChunkReportOrigin::kDiskScan, kUnmarked);
+	}
+	enqueueReport(5, ChunkReportOrigin::kDiskScan, kMarked);
+
+	std::vector<ChunkWithVersionAndType> chunks;
+	hddGetMarkReports(chunks, 2);
+	EXPECT_TRUE(chunks.empty());
+	EXPECT_EQ(gNewChunks.size(), 3U);
+
+	hddGetMarkReports(chunks, 2);
+	EXPECT_TRUE(chunks.empty());
+	EXPECT_EQ(gNewChunks.size(), 1U);
+
+	hddGetMarkReports(chunks, 2);
+	ASSERT_EQ(chunks.size(), 1U);
+	EXPECT_EQ(chunks[0].id, 5U);
+	EXPECT_TRUE(gNewChunkReportOriginRuns.empty());
 }
 
 /// A buffer whose one write, of @p fill bytes at @p blockNum, was replied to its client.

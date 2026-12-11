@@ -164,6 +164,12 @@ public:
 	                            uint32_t versionWithTodelFlag, ChunkPartType chunkType) = 0;
 	virtual void serverHasChunks(matocsserventry *ptr,
 	                             const std::vector<ChunkWithVersionAndType> &chunks) = 0;
+
+	/// A whole new-chunk report packet (cstoma::chunkNew). It has its own call so that a backend
+	/// can treat it apart from the registration packets that serverHasChunks takes; the base
+	/// handles both the same way.
+	virtual void newChunks(matocsserventry *ptr,
+	                       const std::vector<ChunkWithVersionAndType> &chunks) = 0;
 	virtual void damaged(matocsserventry *ptr, uint64_t chunkid, ChunkPartType chunkType) = 0;
 	virtual void lost(matocsserventry *ptr, uint64_t chunkid, ChunkPartType chunkType) = 0;
 	/// A whole damaged-report packet, so a backend can apply it in one transaction; the base
