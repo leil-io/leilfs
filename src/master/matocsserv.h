@@ -115,6 +115,12 @@ struct ServerWithUsage {
 
 using IpCounter = flat_map<uint32_t, int, small_vector<std::pair<uint32_t, int>, 16>>;
 
+enum class RegisteringReplicationDestinations : uint8_t {
+	kAllowed,        // No inventory can hide a part, or the caller accepts the risk.
+	kQueryableOnly,  // A completed query showed which parts registering peers hold.
+	kExcluded        // Unfinished inventories may hide another part of the chunk.
+};
+
 /*! \brief Get list of chunkservers for replication with the given label.
  *
  * This function returns a list of chunkservers that currently don't exceed the given limit of
@@ -129,12 +135,16 @@ using IpCounter = flat_map<uint32_t, int, small_vector<std::pair<uint32_t, int>,
  * \param servers[out] - list of chunkservers for replication.
  * \param totalMatching[out] - number of existing chunkservers that matched the requested label.
  * \param returnedMatching[out] - number of returned chunkservers that matched the requested label.
+ * \param registering - which chunkservers with unfinished inventories may receive the copy.
+ *        Excluded ones count as temporarily unavailable, like servers at their write limit.
  * \return Number of valid entries in \p servers.
  */
 void matocsserv_getservers_lessrepl(const MediaLabel &label, uint32_t min_chunkserver_version,
 		uint16_t replication_write_limit, const IpCounter &ip_counter,
 		std::vector<matocsserventry*> &servers,
-		int &total_matching, int &returned_matching, int &temporarily_unavailable);
+		int &total_matching, int &returned_matching, int &temporarily_unavailable,
+		RegisteringReplicationDestinations registering =
+		    RegisteringReplicationDestinations::kAllowed);
 
 /*! \brief Get chunkserver's label. */
 const MediaLabel& matocsserv_get_label(matocsserventry* eptr);
@@ -251,6 +261,10 @@ void matocsserv_got_querychunks(matocsserventry *eptr, const std::vector<uint8_t
 bool matocsserv_has_incomplete_chunk_registration();
 uint64_t matocsserv_get_chunk_query_connection_generation();
 uint32_t matocsserv_get_on_demand_chunk_query_timeout_ms();
+/// Maximum chunk ids resolved by on-demand queries at once; 0 disables queries.
+uint32_t matocsserv_get_on_demand_chunk_query_limit();
+/// Whether this chunkserver has reported its whole inventory on the current connection.
+bool matocsserv_inventory_complete(const matocsserventry *eptr);
 
 /// Coalesces client discovery while a connected inventory remains incomplete.
 /// Reads include completed peers; mutation discovery can restrict targets.

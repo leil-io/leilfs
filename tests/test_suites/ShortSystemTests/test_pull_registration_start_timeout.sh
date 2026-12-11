@@ -2,7 +2,8 @@ timeout_set '1 minute'
 
 # Suppress START on the first connection to trigger push fallback. Hold one
 # inventory report to check that fallback does not renew pull credits, while
-# ordinary repair can still proceed before the held report arrives.
+# repair still runs before the held report arrives. Repair asks the chunkserver
+# and finds the held replica, so it must not copy it.
 
 master_extra_config='CHUNK_REGISTRATION_CHUNKS_PER_SECOND = 10'
 master_extra_config+='|CHUNK_REGISTRATION_BULK_SIZE = 1'
@@ -49,6 +50,7 @@ bulk_marker="$TEMP_DIR/fallback-bulk-forwarded"
 maintenance_marker="$TEMP_DIR/maintenance-loops-completed"
 credit_marker="$TEMP_DIR/unexpected-fallback-credit"
 repair_marker="$TEMP_DIR/repair-request-during-registration"
+query_marker="$TEMP_DIR/location-query-during-registration"
 release_marker="$TEMP_DIR/release-fallback-tail"
 end_marker="$TEMP_DIR/registration-ended"
 proxy_log="$TEMP_DIR/registration-timeout-proxy.log"
@@ -60,7 +62,8 @@ python3 "${SOURCE_DIR}/tests/tools/registration_timeout_proxy.py" \
 	--ready-marker "$ready_marker" --space-marker "$space_marker" \
 	--opening-marker "$opening_marker" --bulk-marker "$bulk_marker" \
 	--maintenance-marker "$maintenance_marker" --credit-marker "$credit_marker" \
-	--repair-marker "$repair_marker" --release-marker "$release_marker" \
+	--repair-marker "$repair_marker" --query-marker "$query_marker" \
+	--release-marker "$release_marker" \
 	--end-marker "$end_marker" >"$proxy_log" 2>&1 &
 proxy_pid=$!
 trap 'kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" 2>/dev/null || true' EXIT
@@ -75,9 +78,7 @@ assert_eventually 'test -f "$space_marker"'
 # The opening credit is valid and confirms acceptance of early space.
 assert_eventually 'test -f "$opening_marker"'
 
-# Once push fallback starts, the held target must still have one known replica.
 assert_eventually 'test -f "$bulk_marker"'
-assert_equals 1 "$(count_registered_parts "$target_file")"
 
 # Let maintenance run while the target's existing replica remains unreported.
 assert_eventually 'test -f "$maintenance_marker"' '15 seconds'
@@ -86,7 +87,10 @@ MESSAGE='timeout fallback bulks must not generate pull credits' \
 	assert_failure test -f "$credit_marker"
 
 MESSAGE='repair must remain active while fallback inventory is incomplete' \
-	assert_eventually 'test -f "$repair_marker"' '15 seconds'
+	assert_eventually 'test -f "$query_marker"' '15 seconds'
+assert_eventually_equals 'echo 2' "count_registered_parts '$target_file'"
+MESSAGE='repair must not copy the replica held in the fallback inventory' \
+	assert_failure test -f "$repair_marker"
 
 assert_failure test -f "$end_marker"
 

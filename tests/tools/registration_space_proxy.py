@@ -17,6 +17,7 @@ SAU_MATOCS_REGISTER_CHUNKS_CREDIT = 1000 + 183
 SAU_CSTOMA_REGISTER_CHUNKS_END = 1000 + 184
 CSTOMA_SPACE = 101
 SAU_MATOCS_REPLICATE_CHUNK = 1000 + 150
+SAU_MATOCS_QUERY_CHUNKS = 1000 + 180
 CLTOMA_CHUNKSTEST_INFO = 514
 MATOCL_CHUNKSTEST_INFO = 515
 
@@ -42,6 +43,7 @@ def main():
     parser.add_argument("--client-port", required=True, type=int)
     parser.add_argument("--maintenance-marker", required=True)
     parser.add_argument("--repair-marker", required=True)
+    parser.add_argument("--query-marker")
     args = parser.parse_args()
 
     with socket.socket() as listener:
@@ -100,6 +102,8 @@ def main():
                     else:
                         if packet_type == SAU_MATOCS_REPLICATE_CHUNK and not released:
                             signal(args.repair_marker)
+                        if packet_type == SAU_MATOCS_QUERY_CHUNKS and args.query_marker and not released:
+                            signal(args.query_marker)
                         if packet_type == SAU_MATOCS_REGISTER_CHUNKS_START:
                             if len(payload) != 12 or struct.unpack("!I", payload[8:])[0] != 0:
                                 raise RuntimeError("test requires a paced zero-credit start")

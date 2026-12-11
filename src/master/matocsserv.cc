@@ -779,9 +779,27 @@ std::vector<std::pair<matocsserventry *, ChunkPartType>> matocsserv_getservers_f
 	return ret;
 }
 
+/// Whether a chunkserver may receive a background copy under the given inventory policy.
+static bool matocsserv_replication_destination_allowed(const matocsserventry *eptr,
+                                                       RegisteringReplicationDestinations policy) {
+	if (eptr->chunkRegistrationComplete) { return true; }
+	switch (policy) {
+	case RegisteringReplicationDestinations::kAllowed:
+		return true;
+	case RegisteringReplicationDestinations::kQueryableOnly:
+		// A peer that cannot answer queries was not asked, so its absence is unproven.
+		return matocsserv_can_answer_chunk_queries(eptr);
+	case RegisteringReplicationDestinations::kExcluded:
+		return false;
+	}
+	return false;
+}
+
 void matocsserv_getservers_lessrepl(const MediaLabel &label, uint32_t min_chunkserver_version,
-		uint16_t replication_write_limit, const IpCounter &ip_counter, std::vector<matocsserventry *> &servers,
-		int &total_matching, int &returned_matching, int &temporarily_unavailable) {
+                                    uint16_t replication_write_limit, const IpCounter &ip_counter,
+                                    std::vector<matocsserventry *> &servers, int &total_matching,
+                                    int &returned_matching, int &temporarily_unavailable,
+                                    RegisteringReplicationDestinations registering) {
 	total_matching = 0;
 	returned_matching = 0;
 	temporarily_unavailable = 0;
@@ -805,7 +823,10 @@ void matocsserv_getservers_lessrepl(const MediaLabel &label, uint32_t min_chunks
 			matchesRequestedLabel = true;
 		}
 
-		if (eptr->wrepcounter < replication_write_limit) {
+		// An unfinished inventory counts like a busy peer: it may become usable soon,
+		// so label and fallback decisions keep waiting for it.
+		if (eptr->wrepcounter < replication_write_limit &&
+		    matocsserv_replication_destination_allowed(eptr.get(), registering)) {
 			servers.push_back(eptr.get());
 			if (matchesRequestedLabel) {
 				++returned_matching;
@@ -1932,6 +1953,7 @@ static void matocsserv_resolve_chunk_query(uint64_t chunkId, bool complete) {
 	}
 	matocsserv_update_pending_chunk_query_gauge();
 	matoclserv_chunk_locations_resolved(chunkId, complete);
+	chunk_repair_discovery_resolved(chunkId, complete);
 }
 
 /// Retires a peer's owed reply and completes discovery when no targets remain.
@@ -1966,6 +1988,12 @@ uint32_t matocsserv_get_on_demand_chunk_query_waiter_limit() {
 
 uint32_t matocsserv_get_on_demand_chunk_query_timeout_ms() {
 	return gOnDemandChunkQueryTimeout_ms;
+}
+
+uint32_t matocsserv_get_on_demand_chunk_query_limit() { return gOnDemandChunkQueryLimit; }
+
+bool matocsserv_inventory_complete(const matocsserventry *eptr) {
+	return eptr->chunkRegistrationComplete;
 }
 
 bool matocsserv_query_chunk_location(uint64_t chunkId, bool registeringOnly) {

@@ -37,6 +37,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <random>
 #include <tuple>
 #include <unordered_map>
@@ -78,12 +79,13 @@
 #ifdef METARESTORE
 #  include <ctime>
 #else
-#  include "config/cfg.h"
-#  include "common/main.h"
-#  include "common/random.h"
-#  include "master/matoclserv.h"
-#  include "master/matocsserv.h"
-#  include "master/topology.h"
+#include "common/main.h"
+#include "common/random.h"
+#include "config/cfg.h"
+#include "master/chunk_repair_discovery.h"
+#include "master/matoclserv.h"
+#include "master/matocsserv.h"
+#include "master/topology.h"
 #endif
 
 #define MINLOOPTIME 1
@@ -252,6 +254,13 @@ static bool     RebalancingBetweenLabels = false;
 static bool gChunkMaintenanceEnabled = true;
 
 static uint32_t jobsnorepbefore;
+
+// Queries background repair waits for while chunkserver inventories are incomplete.
+static ChunkRepairDiscovery gRepairDiscovery;
+// Repair may use this fraction of the on-demand query limit; clients keep the rest.
+constexpr uint32_t kRepairDiscoveryQueryShare = 4;
+// Answered chunks repair plans again per worker tick, ahead of the regular pass.
+constexpr std::size_t kRepairDiscoveryServingLimit = 1000;
 
 constexpr uint32_t kStartupGracePeriodSeconds = 60;
 static uint32_t starttime;
@@ -2915,6 +2924,8 @@ public:
 	void doEveryLoopTasks();
 	void doEverySecondTasks();
 	void doChunkJobs(Chunk *c, uint16_t serverCount);
+	/// Plans repair for one chunk whose location query was answered; false if none was.
+	bool planAnsweredRepair(uint16_t serverCount);
 	void mainLoop();
 	/// The sweep of one bucket to its end, outside the loop's pacing; see chunk_test_sweep_bucket.
 	void sweepBucket(uint32_t bucket);
@@ -2929,6 +2940,7 @@ private:
 		uint32_t chunks_done_count;
 		uint32_t buckets_done_count;
 		std::size_t endangered_to_serve;
+		std::size_t repair_answers_to_serve;
 		Chunk *node;
 		ActiveLoopWatchdog work_limit;
 		ActiveLoopWatchdog watchdog;
@@ -2944,10 +2956,19 @@ private:
 
 	void deleteInvalidChunkParts(Chunk *c);
 	void deleteAllChunkParts(Chunk *c);
-	bool replicateChunkPart(Chunk *c, Goal::Slice::Type slice_type, int slice_part, ChunkCopiesCalculator& calc, const IpCounter &ip_counter);
+	bool replicateChunkPart(Chunk *c, Goal::Slice::Type slice_type, int slice_part,
+	                        ChunkCopiesCalculator &calc, const IpCounter &ip_counter,
+	                        RegisteringReplicationDestinations registering);
+
+	/// Decides whether repair may plan now while chunkserver inventories are incomplete,
+	/// and which registering chunkservers may receive copies; nullopt means wait.
+	std::optional<RegisteringReplicationDestinations> admitRepair(
+	    Chunk *chunk, const ChunkCopiesCalculator &calculator);
+
 	bool removeUnneededChunkPart(Chunk *c, Goal::Slice::Type slice_type, int slice_part,
 	                             ChunkCopiesCalculator& calc, const IpCounter &ip_counter);
-	bool rebalanceChunkParts(Chunk *c, ChunkCopiesCalculator& calc, bool only_todel, const IpCounter &ip_counter);
+	bool rebalanceChunkParts(Chunk *c, ChunkCopiesCalculator &calc, bool only_todel,
+	                         const IpCounter &ip_counter, bool completeInventoriesOnly = false);
 	bool rebalanceChunkPartsWithSameIp(Chunk *c, ChunkCopiesCalculator &calc, const IpCounter &ip_counter);
 	void updateSortedServers();
 
@@ -3158,7 +3179,8 @@ void ChunkWorker::deleteAllChunkParts(Chunk *c) {
 }
 
 bool ChunkWorker::replicateChunkPart(Chunk *c, Goal::Slice::Type slice_type, int slice_part,
-					ChunkCopiesCalculator &calc, const IpCounter &ip_counter) {
+                                     ChunkCopiesCalculator &calc, const IpCounter &ip_counter,
+                                     RegisteringReplicationDestinations registering) {
 	std::vector<matocsserventry *> servers;
 	int skipped_replications = 0, valid_parts_count = 0, expected_copies = 0;
 	bool tried_to_replicate = false;
@@ -3197,7 +3219,7 @@ bool ChunkWorker::replicateChunkPart(Chunk *c, Goal::Slice::Type slice_type, int
 		int total_matching, returned_matching, temporarily_unavailable;
 		matocsserv_getservers_lessrepl(label_and_count.first, min_chunkserver_version, MaxWriteRepl,
 		                               ip_counter, servers, total_matching, returned_matching,
-		                               temporarily_unavailable);
+		                               temporarily_unavailable, registering);
 
 		// Find a destination server for replication -- the first one without a copy of 'c'
 		matocsserventry *destination = nullptr;
@@ -3341,7 +3363,8 @@ bool ChunkWorker::removeUnneededChunkPart(Chunk *c, Goal::Slice::Type slice_type
 	return false;
 }
 
-bool ChunkWorker::rebalanceChunkParts(Chunk *c, ChunkCopiesCalculator &calc, bool only_todel, const IpCounter &ip_counter) {
+bool ChunkWorker::rebalanceChunkParts(Chunk *c, ChunkCopiesCalculator &calc, bool only_todel,
+                                      const IpCounter &ip_counter, bool completeInventoriesOnly) {
 	if(!only_todel) {
 		double min_usage = sortedServers_.front().disk_usage;
 		double max_usage = sortedServers_.back().disk_usage;
@@ -3397,6 +3420,10 @@ bool ChunkWorker::rebalanceChunkParts(Chunk *c, ChunkCopiesCalculator &calc, boo
 
 		for (const auto &empty_server : sorted_servers) {
 			if (matocsserv_is_killed(empty_server.server)) { continue; }
+			// An unfinished inventory may hide another part of this chunk on the destination.
+			if (completeInventoriesOnly && !matocsserv_inventory_complete(empty_server.server)) {
+				continue;
+			}
 
 			if (!only_todel && gAvoidSameIpChunkservers) {
 				auto empty_server_ip = matocsserv_get_servip(empty_server.server);
@@ -3498,6 +3525,47 @@ bool ChunkWorker::rebalanceChunkPartsWithSameIp(Chunk *c, ChunkCopiesCalculator 
 	return false;
 }
 
+std::optional<RegisteringReplicationDestinations> ChunkWorker::admitRepair(
+    Chunk *chunk, const ChunkCopiesCalculator &calculator) {
+	// Clients keep most of the query limit; repair uses a quarter of it, and at least one query.
+	const uint32_t queryLimit = matocsserv_get_on_demand_chunk_query_limit();
+	auto normalizedQueryLimit = std::max<uint32_t>(1, queryLimit / kRepairDiscoveryQueryShare);
+	auto limit = queryLimit == 0 ? 0 : normalizedQueryLimit;
+	gRepairDiscovery.setLimit(limit);
+
+	const auto admission = gRepairDiscovery.admit(
+	    chunk->chunkid, matocsserv_get_chunk_query_connection_generation(),
+	    [](uint64_t chunkId) { return matocsserv_query_chunk_location(chunkId, true); });
+
+	switch (admission) {
+	case ChunkRepairDiscovery::Admission::kWait:
+		return std::nullopt;
+	case ChunkRepairDiscovery::Admission::kBusy:
+		// A chunk one failure from loss does not wait for a query slot: this visit may repair
+		// it onto completed chunkservers only, as when no query can start. Other chunks wait
+		// for a later visit.
+		if (calculator.getState() == ChunksAvailabilityState::kEndangered) {
+			return RegisteringReplicationDestinations::kExcluded;
+		}
+		return std::nullopt;
+	case ChunkRepairDiscovery::Admission::kConfirmed:
+		// The answer added any unreported parts, so a peer without one is a safe destination.
+		return RegisteringReplicationDestinations::kQueryableOnly;
+	case ChunkRepairDiscovery::Admission::kUnconfirmed:
+		return RegisteringReplicationDestinations::kExcluded;
+	}
+
+	return RegisteringReplicationDestinations::kExcluded;
+}
+
+bool ChunkWorker::planAnsweredRepair(uint16_t serverCount) {
+	const auto chunkId = gRepairDiscovery.takeReady();
+	if (!chunkId) { return false; }
+	if (Chunk *chunk = chunk_find(*chunkId)) { doChunkJobs(chunk, serverCount); }
+	// Planning may stop before using the answer; a later repair asks again.
+	gRepairDiscovery.discardAnswer(*chunkId);
+	return true;
+}
 
 void ChunkWorker::doChunkJobs(Chunk *c, uint16_t serverCount) {
 	// step 0. Update chunk's statistics
@@ -3590,9 +3658,22 @@ void ChunkWorker::doChunkJobs(Chunk *c, uint16_t serverCount) {
 	}
 
 	// step 7. check if chunk needs any replication
+	auto registering = RegisteringReplicationDestinations::kAllowed;
+	const bool inventoriesIncomplete =
+	    commandSink_ == nullptr && matocsserv_has_incomplete_chunk_registration();
+
+	if (inventoriesIncomplete) {
+		registering = RegisteringReplicationDestinations::kExcluded;
+		if (calc.countPartsToRecover() > 0 && jobsnorepbefore < eventloop_time()) {
+			auto admitted = admitRepair(c, calc);
+			if (!admitted) { return; }
+			registering = *admitted;
+		}
+	}
+
 	for (const auto &slice : calc.getTarget()) {
 		for (int i = 0; i < slice.size(); ++i) {
-			if (replicateChunkPart(c, slice.getType(), i, calc, ip_occurrence)) {
+			if (replicateChunkPart(c, slice.getType(), i, calc, ip_occurrence, registering)) {
 				return;
 			}
 		}
@@ -3619,9 +3700,11 @@ void ChunkWorker::doChunkJobs(Chunk *c, uint16_t serverCount) {
 	}
 
 	// step 9. If chunk has parts marked as "to delete" then move them to other servers
-	if(rebalanceChunkParts(c, calc, true, ip_occurrence)) {
-		return;
-	}
+	// A disk marked for removal may be failing, so its parts keep moving during registration.
+	if (rebalanceChunkParts(c, calc, true, ip_occurrence, inventoriesIncomplete)) { return; }
+
+	// Balancing can wait for complete inventories.
+	if (inventoriesIncomplete) { return; }
 
 	if (chunksinfo.notdone.copy_undergoal > 0 && chunksinfo.done.copy_undergoal > 0) {
 		return;
@@ -3733,6 +3816,19 @@ void ChunkWorker::mainLoop() {
 					doChunkJobs(c, stack_.usable_server_count);
 				}
 				--stack_.endangered_to_serve;
+
+				if (stack_.watchdog.expired()) {
+					yield;
+					stack_.watchdog.start();
+					updateSortedServersIfNeeded();
+				}
+			}
+
+			// Plan repair promptly for chunks whose location query has just been answered.
+			stack_.repair_answers_to_serve = kRepairDiscoveryServingLimit;
+			while (stack_.repair_answers_to_serve > 0 &&
+			       planAnsweredRepair(stack_.usable_server_count)) {
+				--stack_.repair_answers_to_serve;
 
 				if (stack_.watchdog.expired()) {
 					yield;
@@ -3930,6 +4026,20 @@ void chunk_test_sweep_bucket(uint64_t chunkid) {
 	worker.sweepBucket(chunkHashPos(chunkid));
 }
 
+void chunk_test_plan_jobs(uint64_t chunkid, uint16_t serverCount) {
+	ChunkWorker worker;
+	worker.doEverySecondTasks();
+	if (Chunk *c = chunk_find(chunkid)) { worker.doChunkJobs(c, serverCount); }
+}
+
+std::size_t chunk_test_plan_answered_repairs(uint16_t serverCount) {
+	ChunkWorker worker;
+	worker.doEverySecondTasks();
+	std::size_t planned = 0;
+	while (worker.planAnsweredRepair(serverCount)) { ++planned; }
+	return planned;
+}
+
 void chunk_jobs_main(void) {
 	if (gChunkMaintenanceEnabled && starttime + gOperationsDelayInit <= eventloop_time() &&
 	    gChunkOperations && gChunkOperations->usesExternalMaintenance()) {
@@ -4065,6 +4175,9 @@ void chunk_store(FILE *fd) {
 void chunk_unload(void) {
 	delete gChunksMetadata;
 	gChunksMetadata = nullptr;
+#ifndef METARESTORE
+	gRepairDiscovery.clear();
+#endif
 }
 
 void chunk_newfs(void) {
@@ -4075,7 +4188,12 @@ void chunk_newfs(void) {
 }
 
 #ifndef METARESTORE
+void chunk_repair_discovery_resolved(uint64_t chunkId, bool complete) {
+	gRepairDiscovery.resolved(chunkId, complete);
+}
+
 void chunk_become_master() {
+	gRepairDiscovery.clear();
 	starttime = eventloop_time();
 	jobsnorepbefore = starttime + gOperationsDelayInit;
 	if (!gChunkMaintenanceEnabled) {

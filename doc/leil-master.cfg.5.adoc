@@ -257,13 +257,31 @@ a version change.
 Replies that contain temporarily busy parts also leave discovery inconclusive:
 required mutations receive a retryable error and can try again once those parts
 are available. Reads still use the locations available when the query resolves.
++
+Background repair queries registering chunkservers in the same way before it
+copies a missing part. When the answers confirm that the part exists, repair
+does not copy it, and a registering chunkserver receives a copy only after it
+confirmed that it holds no other part of that chunk. Without a complete answer,
+repair can still copy the part to a chunkserver that finished registering, which
+may create an extra copy of a part that was only unreported; it avoids
+chunkservers whose inventories are incomplete, and if no other chunkserver fits,
+it waits for a later complete answer or for those inventories to finish. While
+any inventory is incomplete, parts on disks marked for removal still move, but
+only to chunkservers that finished registering; ordinary balancing between
+chunkservers waits until all inventories complete.
 
 *ON_DEMAND_CHUNK_QUERY_LIMIT*:: Maximum number of chunk ids being resolved by
 on-demand queries at the same time (default is 10000). Setting it to 0 disables
 queries. When the limit is reached, reads use currently known locations;
 mutations that still require discovery fail with a retryable error before
 changing versions. The master logs once per saturation episode and counts
-rejections in metadata_chunk_location_query_total.
+rejections in metadata_chunk_location_query_total. When queries are enabled,
+background repair uses a quarter of this limit, and at least one query. When
+that share is in use, a chunk one failure from loss does not wait for a query:
+when the chunk loop plans its repair, it may copy the part to chunkservers that
+finished registering, as without a complete answer. Other repairs wait for a
+later pass. With queries disabled, repair avoids chunkservers whose
+inventories are incomplete.
 +
 For memory safety, at most 100000 client operations may be deferred across
 all queries. Reaching this cap uses the same read fallback and mutation refusal

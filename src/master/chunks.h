@@ -81,6 +81,10 @@ bool chunk_needs_version_increase(uint64_t chunkid);
 /// For tests only: the chunk loop's sweep of the bucket of @p chunkid, run at once by a worker of
 /// its own. It erases from a bucket the loop's own worker may stand in, so nothing else calls it.
 void chunk_test_sweep_bucket(uint64_t chunkid);
+/// For tests only: background maintenance planning of one chunk by a worker of its own.
+void chunk_test_plan_jobs(uint64_t chunkid, uint16_t serverCount);
+/// For tests only: plans repair for every chunk whose location query has been answered.
+std::size_t chunk_test_plan_answered_repairs(uint16_t serverCount);
 
 /// Marks a cached chunk as owing a version increase without changing its parts or lock.
 /// For a backend restoring the requirement on re-entry; an unknown chunk is ignored.
@@ -379,6 +383,9 @@ bool chunk_maintenance_enabled();
 /// Whether the startup delay of chunk operations (OPERATIONS_DELAY_INIT) has passed; chunk
 /// backends use this readiness gate for maintenance admission.
 bool chunk_operations_delay_passed();
+/// Lets background repair act on a finished chunk-location query it was waiting for.
+/// @param complete All queried peers answered after scanning, with no busy part.
+void chunk_repair_discovery_resolved(uint64_t chunkId, bool complete);
 /// Optimize a copies calculation using the engine's applied policy and assignment cache.
 void chunk_optimize_copies(ChunkCopiesCalculator &calculator);
 
