@@ -37,6 +37,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <random>
 #include <tuple>
 #include <unordered_map>
@@ -78,12 +79,13 @@
 #ifdef METARESTORE
 #  include <ctime>
 #else
-#  include "config/cfg.h"
-#  include "common/main.h"
-#  include "common/random.h"
-#  include "master/matoclserv.h"
-#  include "master/matocsserv.h"
-#  include "master/topology.h"
+#include "common/main.h"
+#include "common/random.h"
+#include "config/cfg.h"
+#include "master/chunk_repair_discovery.h"
+#include "master/matoclserv.h"
+#include "master/matocsserv.h"
+#include "master/topology.h"
 #endif
 
 #define MINLOOPTIME 1
@@ -133,13 +135,18 @@ struct ChunkPart {
 	ChunkPartType type; /*!< Part type. */
 	uint16_t csid : 13; /*!< Chunkserver id. */
 	uint16_t state : 3; /*!< Chunk part state. */
-	bool beingWritten = false;  /*!< Indicates if the chunk part is being written, i.e locked. */
+	uint32_t beingWritten : 1 = false;  ///< Part is being written, i.e. locked.
+	// Connection on which this part was learned; packed to keep the record at 12 bytes.
+	uint32_t connectionGeneration : csdbentry::kConnectionGenerationBits = 0;
 
 	ChunkPart() : version(0), type(), csid(0), state(INVALID) {}
 
 	ChunkPart(uint16_t part_csid, int part_state, uint32_t part_version,
 	          const ChunkPartType &part_type)
-	    : version(part_version), type(part_type), csid(part_csid), state(part_state) {}
+	    : version(part_version), type(part_type), csid(part_csid), state(part_state) {
+		const auto *server = csdb_find(part_csid);
+		if (server != nullptr) { connectionGeneration = server->connectionGeneration; }
+	}
 
 	bool is_busy() const {
 		return state == BUSY || state == TDBUSY;
@@ -218,6 +225,9 @@ struct ChunkPart {
 	}
 };
 
+// Connection tracking must not increase memory per stored part.
+static_assert(sizeof(ChunkPart) == 12);
+
 static void*                         gChunkLoopEventHandle = NULL;
 
 static uint32_t gOperationsDelayDisconnect = 3600;
@@ -244,6 +254,13 @@ static bool     RebalancingBetweenLabels = false;
 static bool gChunkMaintenanceEnabled = true;
 
 static uint32_t jobsnorepbefore;
+
+// Queries background repair waits for while chunkserver inventories are incomplete.
+static ChunkRepairDiscovery gRepairDiscovery;
+// Repair may use this fraction of the on-demand query limit; clients keep the rest.
+constexpr uint32_t kRepairDiscoveryQueryShare = 4;
+// Answered chunks repair plans again per worker tick, ahead of the regular pass.
+constexpr std::size_t kRepairDiscoveryServingLimit = 1000;
 
 constexpr uint32_t kStartupGracePeriodSeconds = 60;
 static uint32_t starttime;
@@ -941,7 +958,8 @@ void chunk_handle_disconnected_copies(Chunk *c) {
 	bool any_lost_copy_being_written = false;
 	auto it = std::remove_if(c->parts.begin(), c->parts.end(), [&](const ChunkPart &part) {
 		const auto *server = csdb_find(part.csid);
-		if (server == nullptr || server->eptr == nullptr) {
+		if (server == nullptr || server->eptr == nullptr ||
+		    part.connectionGeneration != server->connectionGeneration) {
 			if (part.is_being_written()) { any_lost_copy_being_written = true; }
 			if (gChunkOperations) { gChunkOperations->copyDropped(c->chunkid, part.csid); }
 			return true;
@@ -1021,6 +1039,12 @@ Chunk *chunk_find(uint64_t chunkid) {
 }
 
 #ifndef METARESTORE
+void chunk_invalidate_last_lookup() {
+	if (gChunksMetadata == nullptr) { return; }
+	gChunksMetadata->lastchunkid = 0;
+	gChunksMetadata->lastchunkptr = nullptr;
+}
+
 /// Forgets the cached result of the last lookup when it is this chunk.
 static void chunk_drop_last_lookup(const Chunk *chunk) {
 	if (gChunksMetadata->lastchunkptr == chunk) {
@@ -1383,12 +1407,14 @@ Chunk *chunk_loaded_or_new(uint64_t chunkId) {
 
 /// @brief A plan's part on the registered chunkserver @p csid.
 ChunkMutationPlan::Part chunk_planned_part(uint16_t csid, ChunkPartType type) {
-	matocsserventry *connection = csdb_find(csid)->eptr;
+	const auto *server = csdb_find(csid);
+	matocsserventry *connection = server->eptr;
 	ChunkMutationPlan::Part part;
 	part.csid = csid;
 	part.ip = matocsserv_get_servip(connection);
 	part.port = matocsserv_get_servport(connection);
 	part.type = type;
+	part.connectionGeneration = server->connectionGeneration;
 	return part;
 }
 
@@ -1396,7 +1422,10 @@ ChunkMutationPlan::Part chunk_planned_part(uint16_t csid, ChunkPartType type) {
 /// removed from the registry (its id slot may already belong to another server).
 matocsserventry *chunk_planned_part_server(const ChunkMutationPlan::Part &part) {
 	const csdbentry *server = csdb_find(part.csid);
-	if (server == nullptr || server->eptr == nullptr) { return nullptr; }
+	if (server == nullptr || server->eptr == nullptr ||
+	    server->connectionGeneration != part.connectionGeneration) {
+		return nullptr;
+	}
 	const uint32_t ip = matocsserv_get_servip(server->eptr);
 	const uint16_t port = matocsserv_get_servport(server->eptr);
 	return ip == part.ip && port == part.port ? server->eptr : nullptr;
@@ -1448,7 +1477,8 @@ void chunk_create_operation(Chunk *&createdChunk, uint64_t chunkId, uint8_t goal
 static ChunkPart *chunk_planned_live_part(Chunk *chunk, const ChunkMutationPlan::Part &planned) {
 	if (chunk_planned_part_server(planned) == nullptr) { return nullptr; }
 	auto part = std::find_if(chunk->parts.begin(), chunk->parts.end(), [&](const ChunkPart &p) {
-		return p.csid == planned.csid && p.type == planned.type && p.is_valid();
+		return p.csid == planned.csid && p.type == planned.type && p.is_valid() &&
+		       p.connectionGeneration == planned.connectionGeneration;
 	});
 	return part == chunk->parts.end() ? nullptr : &*part;
 }
@@ -1494,6 +1524,20 @@ void chunk_increase_version_operation(Chunk *chunk, bool needsLocking,
 	chunk->operation = Chunk::SET_VERSION;
 	chunk->version++;
 	chunk_invalidate_stale_parts(chunk);
+}
+
+bool chunk_get_part_state(matocsserventry *server, uint64_t chunkId, ChunkPartType type,
+                          ChunkPartState &state) {
+	auto *chunk = chunk_find(chunkId);
+	if (chunk == nullptr) { return false; }
+	for (const auto &part : chunk->parts) {
+		if (part.server() == server && part.type == type) {
+			state = {chunk->version, part.version, part.is_valid(), part.is_busy(),
+			         part.is_todel()};
+			return true;
+		}
+	}
+	return false;
 }
 
 /// Share the rule for locking a part on its chunkserver so reply prediction and the lock
@@ -1774,14 +1818,22 @@ uint8_t chunk_plan_change(uint64_t currentChunkId, uint32_t lockId, bool quotaEx
 		return SAUNAFS_ERROR_LOCKED;
 	}
 
-	// Check if the chunk is writable
-	if (!currentChunk->isWritable()) { return SAUNAFS_ERROR_CHUNKLOST; }
+	// Check if the chunk is writable. Report the chunk id along with the failure:
+	// the caller defers the request on the on-demand chunk-location query, which
+	// needs to know which chunk to ask the registering chunkservers about.
+	if (!currentChunk->isWritable()) {
+		plan.targetChunkId = currentChunkId;
+		return SAUNAFS_ERROR_CHUNKLOST;
+	}
 
 	// Check if the chunk would be safe to write with the desired redundancy level
 	ChunkCopiesCalculator calculator(currentChunk->getGoal());
 	for (auto &part : currentChunk->parts) { calculator.addPart(part.type, MediaLabel::kWildcard); }
 	calculator.evalRedundancyLevel();
-	if (!calculator.isSafeEnoughToWrite(gRedundancyLevel)) { return SAUNAFS_ERROR_NOCHUNKSERVERS; }
+	if (!calculator.isSafeEnoughToWrite(gRedundancyLevel)) {
+		plan.targetChunkId = currentChunkId;
+		return SAUNAFS_ERROR_NOCHUNKSERVERS;
+	}
 
 	return chunk_plan_file_change(
 	    currentChunk, quotaExceeded,
@@ -1990,14 +2042,18 @@ bool chunk_apply_mutation_plan(const ChunkMutationPlan &plan, uint8_t &operation
 /// target chunk ID to the caller in case of modification.
 /// @param minServerVersion The minimum server version required for the chunk creation, used to
 /// check if the operation can be performed in case of creation.
+/// @param beforeMutation Optional plan check, also called for failed plans. A non-OK
+///        result refuses a valid plan before registry changes or chunkserver commands.
 /// @return The status of the operation.
 uint8_t chunk_multi_modify(uint64_t currentChunkId, uint32_t *lockid, uint8_t goal,
                            bool quotaExceeded, uint8_t *operation, uint64_t *targetChunkId,
-                           uint32_t minServerVersion = 0) {
+                           uint32_t minServerVersion, const ChunkMutationCheck &beforeMutation) {
 	const auto plan =
 	    chunk_plan_modify(currentChunkId, *lockid, goal, quotaExceeded, minServerVersion);
 	if (plan.targetChunkId != 0) { *targetChunkId = plan.targetChunkId; }
+	const auto checked = beforeMutation ? beforeMutation(plan) : uint8_t{SAUNAFS_STATUS_OK};
 	if (plan.status != SAUNAFS_STATUS_OK) { return plan.status; }
+	if (checked != SAUNAFS_STATUS_OK) { return checked; }
 
 	assert(chunk_mutation_plan_current(plan));
 	chunk_run_mutation_plan(plan, *operation);
@@ -2022,14 +2078,18 @@ uint8_t chunk_multi_modify(uint64_t currentChunkId, uint32_t *lockid, uint8_t go
 /// performed.
 /// @param targetChunkId Pointer to the target chunk ID after truncation, used to transmit the
 /// target chunk ID to the caller in case of truncation.
+/// @param beforeMutation Optional plan check, also called for failed plans. A non-OK
+///        result refuses a valid plan before registry changes or chunkserver commands.
 /// @return The status of the operation.
 uint8_t chunk_multi_truncate(uint64_t currentChunkId, uint32_t lockid, uint32_t length,
                              uint8_t goal, bool denyTruncatingParityParts, bool quotaExceeded,
-                             uint64_t *targetChunkId) {
+                             uint64_t *targetChunkId, const ChunkMutationCheck &beforeMutation) {
 	const auto plan = chunk_plan_truncate(currentChunkId, lockid, length, goal,
 	                                      denyTruncatingParityParts, quotaExceeded);
 	if (plan.targetChunkId != 0) { *targetChunkId = plan.targetChunkId; }
+	const auto checked = beforeMutation ? beforeMutation(plan) : uint8_t{SAUNAFS_STATUS_OK};
 	if (plan.status != SAUNAFS_STATUS_OK) { return plan.status; }
+	if (checked != SAUNAFS_STATUS_OK) { return checked; }
 
 	uint8_t operation = Chunk::NONE;
 	assert(chunk_mutation_plan_current(plan));
@@ -2466,6 +2526,21 @@ void chunk_server_has_chunk(matocsserventry *ptr, uint64_t chunkid, uint32_t ver
 			default:
 				break;
 			}
+
+			// Queued announcements and registration bulks may predate a version change,
+			// including one triggered by an on-demand query. Preserve the known current
+			// version and leave BUSY state for the operation's completion to clear.
+			if (new_version < c->version && part.version == c->version && part.is_valid()) {
+				// Refresh conflicting disk flags when possible. Without query support,
+				// allow stale reports to set to-delete, but never clear it.
+				if (part.is_todel() != todel &&
+				    !matocsserv_refresh_chunk_disk_state(ptr, chunkid, chunkType) && todel) {
+					part.mark_todel();
+					c->updateStats();
+				}
+				return;
+			}
+
 			if (part.version != new_version) {
 				safs_pretty_syslog(LOG_WARNING, "chunk %016" PRIX64 ": master data indicated "
 						"version %08" PRIX32 ", chunkserver reports %08"
@@ -2517,7 +2592,7 @@ void chunk_damaged(matocsserventry *ptr, uint64_t chunkid, ChunkPartType chunk_t
 			return;
 		}
 	}
-	c->parts.push_back(ChunkPart(server_csid, ChunkPart::INVALID, 0, slice_traits::standard::ChunkPartType()));
+	c->parts.push_back(ChunkPart(server_csid, ChunkPart::INVALID, 0, chunk_type));
 	c->updateStats();
 	c->needVersionIncrease = 1;
 }
@@ -2551,8 +2626,7 @@ void chunk_server_disconnected(matocsserventry */*ptr*/, const MediaLabel &label
 	gCurrentChunkInZombieLoopIndex = 0;
 	eventloop_make_next_poll_nonblocking();
 	fs_cs_disconnected();
-	gChunksMetadata->lastchunkid = 0;
-	gChunksMetadata->lastchunkptr = NULL;
+	chunk_invalidate_last_lookup();
 }
 
 void chunk_server_unlabelled_connected() {
@@ -2850,6 +2924,8 @@ public:
 	void doEveryLoopTasks();
 	void doEverySecondTasks();
 	void doChunkJobs(Chunk *c, uint16_t serverCount);
+	/// Plans repair for one chunk whose location query was answered; false if none was.
+	bool planAnsweredRepair(uint16_t serverCount);
 	void mainLoop();
 	/// The sweep of one bucket to its end, outside the loop's pacing; see chunk_test_sweep_bucket.
 	void sweepBucket(uint32_t bucket);
@@ -2864,6 +2940,7 @@ private:
 		uint32_t chunks_done_count;
 		uint32_t buckets_done_count;
 		std::size_t endangered_to_serve;
+		std::size_t repair_answers_to_serve;
 		Chunk *node;
 		ActiveLoopWatchdog work_limit;
 		ActiveLoopWatchdog watchdog;
@@ -2879,10 +2956,19 @@ private:
 
 	void deleteInvalidChunkParts(Chunk *c);
 	void deleteAllChunkParts(Chunk *c);
-	bool replicateChunkPart(Chunk *c, Goal::Slice::Type slice_type, int slice_part, ChunkCopiesCalculator& calc, const IpCounter &ip_counter);
+	bool replicateChunkPart(Chunk *c, Goal::Slice::Type slice_type, int slice_part,
+	                        ChunkCopiesCalculator &calc, const IpCounter &ip_counter,
+	                        RegisteringReplicationDestinations registering);
+
+	/// Decides whether repair may plan now while chunkserver inventories are incomplete,
+	/// and which registering chunkservers may receive copies; nullopt means wait.
+	std::optional<RegisteringReplicationDestinations> admitRepair(
+	    Chunk *chunk, const ChunkCopiesCalculator &calculator);
+
 	bool removeUnneededChunkPart(Chunk *c, Goal::Slice::Type slice_type, int slice_part,
 	                             ChunkCopiesCalculator& calc, const IpCounter &ip_counter);
-	bool rebalanceChunkParts(Chunk *c, ChunkCopiesCalculator& calc, bool only_todel, const IpCounter &ip_counter);
+	bool rebalanceChunkParts(Chunk *c, ChunkCopiesCalculator &calc, bool only_todel,
+	                         const IpCounter &ip_counter, bool completeInventoriesOnly = false);
 	bool rebalanceChunkPartsWithSameIp(Chunk *c, ChunkCopiesCalculator &calc, const IpCounter &ip_counter);
 	void updateSortedServers();
 
@@ -2980,6 +3066,9 @@ uint32_t ChunkWorker::getMinChunkserverVersion(Chunk */*c*/, ChunkPartType /*typ
 
 bool ChunkWorker::tryReplication(Chunk *c, ChunkPartType part_to_recover,
 				matocsserventry *destination_server) {
+	// A cached rebalance candidate may now be marked for disconnection.
+	if (matocsserv_is_killed(destination_server)) { return false; }
+
 	// TODO(msulikowski) Prefer VALID over TDVALID copies.
 	std::vector<matocsserventry *> standard_servers;
 	std::vector<matocsserventry *> all_servers;
@@ -3090,7 +3179,8 @@ void ChunkWorker::deleteAllChunkParts(Chunk *c) {
 }
 
 bool ChunkWorker::replicateChunkPart(Chunk *c, Goal::Slice::Type slice_type, int slice_part,
-					ChunkCopiesCalculator &calc, const IpCounter &ip_counter) {
+                                     ChunkCopiesCalculator &calc, const IpCounter &ip_counter,
+                                     RegisteringReplicationDestinations registering) {
 	std::vector<matocsserventry *> servers;
 	int skipped_replications = 0, valid_parts_count = 0, expected_copies = 0;
 	bool tried_to_replicate = false;
@@ -3129,7 +3219,7 @@ bool ChunkWorker::replicateChunkPart(Chunk *c, Goal::Slice::Type slice_type, int
 		int total_matching, returned_matching, temporarily_unavailable;
 		matocsserv_getservers_lessrepl(label_and_count.first, min_chunkserver_version, MaxWriteRepl,
 		                               ip_counter, servers, total_matching, returned_matching,
-		                               temporarily_unavailable);
+		                               temporarily_unavailable, registering);
 
 		// Find a destination server for replication -- the first one without a copy of 'c'
 		matocsserventry *destination = nullptr;
@@ -3273,7 +3363,8 @@ bool ChunkWorker::removeUnneededChunkPart(Chunk *c, Goal::Slice::Type slice_type
 	return false;
 }
 
-bool ChunkWorker::rebalanceChunkParts(Chunk *c, ChunkCopiesCalculator &calc, bool only_todel, const IpCounter &ip_counter) {
+bool ChunkWorker::rebalanceChunkParts(Chunk *c, ChunkCopiesCalculator &calc, bool only_todel,
+                                      const IpCounter &ip_counter, bool completeInventoriesOnly) {
 	if(!only_todel) {
 		double min_usage = sortedServers_.front().disk_usage;
 		double max_usage = sortedServers_.back().disk_usage;
@@ -3329,6 +3420,10 @@ bool ChunkWorker::rebalanceChunkParts(Chunk *c, ChunkCopiesCalculator &calc, boo
 
 		for (const auto &empty_server : sorted_servers) {
 			if (matocsserv_is_killed(empty_server.server)) { continue; }
+			// An unfinished inventory may hide another part of this chunk on the destination.
+			if (completeInventoriesOnly && !matocsserv_inventory_complete(empty_server.server)) {
+				continue;
+			}
 
 			if (!only_todel && gAvoidSameIpChunkservers) {
 				auto empty_server_ip = matocsserv_get_servip(empty_server.server);
@@ -3430,6 +3525,47 @@ bool ChunkWorker::rebalanceChunkPartsWithSameIp(Chunk *c, ChunkCopiesCalculator 
 	return false;
 }
 
+std::optional<RegisteringReplicationDestinations> ChunkWorker::admitRepair(
+    Chunk *chunk, const ChunkCopiesCalculator &calculator) {
+	// Clients keep most of the query limit; repair uses a quarter of it, and at least one query.
+	const uint32_t queryLimit = matocsserv_get_on_demand_chunk_query_limit();
+	auto normalizedQueryLimit = std::max<uint32_t>(1, queryLimit / kRepairDiscoveryQueryShare);
+	auto limit = queryLimit == 0 ? 0 : normalizedQueryLimit;
+	gRepairDiscovery.setLimit(limit);
+
+	const auto admission = gRepairDiscovery.admit(
+	    chunk->chunkid, matocsserv_get_chunk_query_connection_generation(),
+	    [](uint64_t chunkId) { return matocsserv_query_chunk_location(chunkId, true); });
+
+	switch (admission) {
+	case ChunkRepairDiscovery::Admission::kWait:
+		return std::nullopt;
+	case ChunkRepairDiscovery::Admission::kBusy:
+		// A chunk one failure from loss does not wait for a query slot: this visit may repair
+		// it onto completed chunkservers only, as when no query can start. Other chunks wait
+		// for a later visit.
+		if (calculator.getState() == ChunksAvailabilityState::kEndangered) {
+			return RegisteringReplicationDestinations::kExcluded;
+		}
+		return std::nullopt;
+	case ChunkRepairDiscovery::Admission::kConfirmed:
+		// The answer added any unreported parts, so a peer without one is a safe destination.
+		return RegisteringReplicationDestinations::kQueryableOnly;
+	case ChunkRepairDiscovery::Admission::kUnconfirmed:
+		return RegisteringReplicationDestinations::kExcluded;
+	}
+
+	return RegisteringReplicationDestinations::kExcluded;
+}
+
+bool ChunkWorker::planAnsweredRepair(uint16_t serverCount) {
+	const auto chunkId = gRepairDiscovery.takeReady();
+	if (!chunkId) { return false; }
+	if (Chunk *chunk = chunk_find(*chunkId)) { doChunkJobs(chunk, serverCount); }
+	// Planning may stop before using the answer; a later repair asks again.
+	gRepairDiscovery.discardAnswer(*chunkId);
+	return true;
+}
 
 void ChunkWorker::doChunkJobs(Chunk *c, uint16_t serverCount) {
 	// step 0. Update chunk's statistics
@@ -3522,9 +3658,22 @@ void ChunkWorker::doChunkJobs(Chunk *c, uint16_t serverCount) {
 	}
 
 	// step 7. check if chunk needs any replication
+	auto registering = RegisteringReplicationDestinations::kAllowed;
+	const bool inventoriesIncomplete =
+	    commandSink_ == nullptr && matocsserv_has_incomplete_chunk_registration();
+
+	if (inventoriesIncomplete) {
+		registering = RegisteringReplicationDestinations::kExcluded;
+		if (calc.countPartsToRecover() > 0 && jobsnorepbefore < eventloop_time()) {
+			auto admitted = admitRepair(c, calc);
+			if (!admitted) { return; }
+			registering = *admitted;
+		}
+	}
+
 	for (const auto &slice : calc.getTarget()) {
 		for (int i = 0; i < slice.size(); ++i) {
-			if (replicateChunkPart(c, slice.getType(), i, calc, ip_occurrence)) {
+			if (replicateChunkPart(c, slice.getType(), i, calc, ip_occurrence, registering)) {
 				return;
 			}
 		}
@@ -3551,9 +3700,11 @@ void ChunkWorker::doChunkJobs(Chunk *c, uint16_t serverCount) {
 	}
 
 	// step 9. If chunk has parts marked as "to delete" then move them to other servers
-	if(rebalanceChunkParts(c, calc, true, ip_occurrence)) {
-		return;
-	}
+	// A disk marked for removal may be failing, so its parts keep moving during registration.
+	if (rebalanceChunkParts(c, calc, true, ip_occurrence, inventoriesIncomplete)) { return; }
+
+	// Balancing can wait for complete inventories.
+	if (inventoriesIncomplete) { return; }
 
 	if (chunksinfo.notdone.copy_undergoal > 0 && chunksinfo.done.copy_undergoal > 0) {
 		return;
@@ -3665,6 +3816,19 @@ void ChunkWorker::mainLoop() {
 					doChunkJobs(c, stack_.usable_server_count);
 				}
 				--stack_.endangered_to_serve;
+
+				if (stack_.watchdog.expired()) {
+					yield;
+					stack_.watchdog.start();
+					updateSortedServersIfNeeded();
+				}
+			}
+
+			// Plan repair promptly for chunks whose location query has just been answered.
+			stack_.repair_answers_to_serve = kRepairDiscoveryServingLimit;
+			while (stack_.repair_answers_to_serve > 0 &&
+			       planAnsweredRepair(stack_.usable_server_count)) {
+				--stack_.repair_answers_to_serve;
 
 				if (stack_.watchdog.expired()) {
 					yield;
@@ -3795,6 +3959,16 @@ bool chunk_server_holds_valid_part(uint64_t chunkid, matocsserventry *server) {
 	});
 }
 
+bool chunk_server_holds_valid_part(uint64_t chunkid, matocsserventry *server,
+                                   ChunkPartType partType) {
+	Chunk *c = chunk_find(chunkid);
+	if (c == nullptr || server == nullptr) { return false; }
+	return std::any_of(c->parts.begin(), c->parts.end(), [&](const ChunkPart &part) {
+		return part.server() == server && part.type == partType && part.is_valid() &&
+		       part.version == c->version;
+	});
+}
+
 size_t chunk_reclaim_unreferenced(size_t budget, const std::function<bool(uint64_t)> &hasRecord,
                                   const std::function<bool(matocsserventry *)> &mayDelete) {
 	// Resumes where the previous call stopped, inside a bucket too, so a small budget still
@@ -3850,6 +4024,20 @@ void chunk_set_maintenance_enabled(bool enabled) { gChunkMaintenanceEnabled = en
 void chunk_test_sweep_bucket(uint64_t chunkid) {
 	ChunkWorker worker;
 	worker.sweepBucket(chunkHashPos(chunkid));
+}
+
+void chunk_test_plan_jobs(uint64_t chunkid, uint16_t serverCount) {
+	ChunkWorker worker;
+	worker.doEverySecondTasks();
+	if (Chunk *c = chunk_find(chunkid)) { worker.doChunkJobs(c, serverCount); }
+}
+
+std::size_t chunk_test_plan_answered_repairs(uint16_t serverCount) {
+	ChunkWorker worker;
+	worker.doEverySecondTasks();
+	std::size_t planned = 0;
+	while (worker.planAnsweredRepair(serverCount)) { ++planned; }
+	return planned;
 }
 
 void chunk_jobs_main(void) {
@@ -3987,6 +4175,9 @@ void chunk_store(FILE *fd) {
 void chunk_unload(void) {
 	delete gChunksMetadata;
 	gChunksMetadata = nullptr;
+#ifndef METARESTORE
+	gRepairDiscovery.clear();
+#endif
 }
 
 void chunk_newfs(void) {
@@ -3997,7 +4188,12 @@ void chunk_newfs(void) {
 }
 
 #ifndef METARESTORE
+void chunk_repair_discovery_resolved(uint64_t chunkId, bool complete) {
+	gRepairDiscovery.resolved(chunkId, complete);
+}
+
 void chunk_become_master() {
+	gRepairDiscovery.clear();
 	starttime = eventloop_time();
 	jobsnorepbefore = starttime + gOperationsDelayInit;
 	if (!gChunkMaintenanceEnabled) {

@@ -22,6 +22,8 @@
 
 #include "common/platform.h"
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -39,6 +41,58 @@ extern Timeout gTimeoutSinceLastChunkRegistration;
 struct matocsserventry;
 
 struct csdbentry;
+struct ChunkMutationPlan;
+
+/// One bounded window per master activation; peer arrivals never extend it.
+class PromotionMutationGuard {
+public:
+	/// @param duration Fixed refusal interval for this activation.
+	/// @param firstNewChunkId Next ID at activation; 0 if allocation is not monotonic.
+	/// @param now Time the master becomes active.
+	void start(std::chrono::seconds duration, uint64_t firstNewChunkId,
+	           SteadyTimePoint now = SteadyClock::now()) {
+		deadline_ = now + duration;
+		firstNewChunkId_ = firstNewChunkId;
+	}
+
+	/// Blocks version moves and initial EC truncates for chunks predating activation.
+	/// @param plan Proposed mutation, including failed plans.
+	/// @param now Monotonic time at admission.
+	bool blocks(const ChunkMutationPlan &plan, SteadyTimePoint now = SteadyClock::now()) const;
+
+private:
+	SteadyTimePoint deadline_{};
+	uint64_t firstNewChunkId_ = 0;  ///< Newer IDs cannot have pre-activation replicas.
+};
+
+/// Starts the fixed window once on startup or promotion, before serving clients.
+void matocsserv_start_promotion_mutation_guard();
+
+/// Discovery confirmation belongs to one deferred mutation, not every stored chunk.
+struct ChunkMutationDiscovery {
+	uint64_t chunkId = 0;               ///< Chunk requiring discovery; 0 for an ordinary lookup.
+	uint32_t version = 0;               ///< Version whose replica set was queried.
+	uint64_t connectionGeneration = 0;  ///< Invalidated by connection joins and departures.
+	bool complete = false;              ///< All queried peers answered after scanning, without busy parts.
+
+	/// Resets missing or stale discovery, including admission to client-assisted truncation.
+	/// @param plan The proposed write or truncate, including failed plans.
+	/// @param inventoryIncomplete Whether a connected peer's inventory is incomplete.
+	/// @param currentConnectionGeneration Current peer-set generation to validate against.
+	/// @return True if the request needs discovery before this plan can proceed.
+	bool requiresQuery(const ChunkMutationPlan &plan, bool inventoryIncomplete,
+	                   uint64_t currentConnectionGeneration);
+};
+
+/// Checks discovery during inventory recovery; steady state uses maintained counters.
+/// Identity backends are exempt, and client-assisted truncates are checked before zeroing.
+/// @param plan The proposed write or truncate, including failed plans.
+/// @param[in,out] discovery Request confirmation, reset if a new query is required.
+/// @return SAUNAFS_STATUS_OK if discovery is unnecessary or confirmed;
+///         SAUNAFS_ERROR_NOCHUNKSERVERS if it is still required;
+///         SAUNAFS_ERROR_NOTDONE during the promotion mutation window.
+uint8_t matocsserv_check_mutation_discovery(const ChunkMutationPlan &plan,
+                                            ChunkMutationDiscovery &discovery);
 
 /// A list of chunkservers.
 using Chunkservers = std::vector<matocsserventry*>;
@@ -61,6 +115,12 @@ struct ServerWithUsage {
 
 using IpCounter = flat_map<uint32_t, int, small_vector<std::pair<uint32_t, int>, 16>>;
 
+enum class RegisteringReplicationDestinations : uint8_t {
+	kAllowed,        // No inventory can hide a part, or the caller accepts the risk.
+	kQueryableOnly,  // A completed query showed which parts registering peers hold.
+	kExcluded        // Unfinished inventories may hide another part of the chunk.
+};
+
 /*! \brief Get list of chunkservers for replication with the given label.
  *
  * This function returns a list of chunkservers that currently don't exceed the given limit of
@@ -75,12 +135,16 @@ using IpCounter = flat_map<uint32_t, int, small_vector<std::pair<uint32_t, int>,
  * \param servers[out] - list of chunkservers for replication.
  * \param totalMatching[out] - number of existing chunkservers that matched the requested label.
  * \param returnedMatching[out] - number of returned chunkservers that matched the requested label.
+ * \param registering - which chunkservers with unfinished inventories may receive the copy.
+ *        Excluded ones count as temporarily unavailable, like servers at their write limit.
  * \return Number of valid entries in \p servers.
  */
 void matocsserv_getservers_lessrepl(const MediaLabel &label, uint32_t min_chunkserver_version,
 		uint16_t replication_write_limit, const IpCounter &ip_counter,
 		std::vector<matocsserventry*> &servers,
-		int &total_matching, int &returned_matching, int &temporarily_unavailable);
+		int &total_matching, int &returned_matching, int &temporarily_unavailable,
+		RegisteringReplicationDestinations registering =
+		    RegisteringReplicationDestinations::kAllowed);
 
 /*! \brief Get chunkserver's label. */
 const MediaLabel& matocsserv_get_label(matocsserventry* eptr);
@@ -181,6 +245,94 @@ csdbentry *matocsserv_get_csdb(matocsserventry* eptr);
 
 /// A connected chunkserver entry for unit tests, linked with @p entry both ways when one is
 /// given, so the chunk registry addresses it and sends to it as it does to a registered one.
+/// Listed connections also participate in client query fan-out and target cleanup.
 matocsserventry *matocsserv_test_connection(csdbentry *entry, uint32_t ip, uint16_t port,
-                                            uint32_t version);
+                                            uint32_t version, bool listed = false);
 void matocsserv_test_connection_free(matocsserventry *eptr);
+
+/// Handles query replies for discovery and disk-state refreshes.
+/// @param eptr Connection that returned the query reply.
+/// @param data Serialized reply payload, excluding the packet header.
+/// @param now Clock snapshot used to schedule retries of unresolved refresh parts.
+void matocsserv_got_querychunks(matocsserventry *eptr, const std::vector<uint8_t> &data,
+                                SteadyTimePoint now = SteadyClock::now());
+
+/// True if a connected inventory-sending peer has not completed registration.
+bool matocsserv_has_incomplete_chunk_registration();
+uint64_t matocsserv_get_chunk_query_connection_generation();
+uint32_t matocsserv_get_on_demand_chunk_query_timeout_ms();
+/// Maximum chunk ids resolved by on-demand queries at once; 0 disables queries.
+uint32_t matocsserv_get_on_demand_chunk_query_limit();
+/// Whether this chunkserver has reported its whole inventory on the current connection.
+bool matocsserv_inventory_complete(const matocsserventry *eptr);
+
+/// Coalesces client discovery while a connected inventory remains incomplete.
+/// Reads include completed peers; mutation discovery can restrict targets.
+/// @param chunkId Chunk whose locations should be discovered.
+/// @param registeringOnly Restrict new attempts to peers with incomplete inventories.
+///        During registration, existing attempts are joined without changing targets.
+/// @return True to defer the client reply until matoclserv_chunk_locations_resolved()
+/// runs after all answers or timeout; false if no query can start.
+bool matocsserv_query_chunk_location(uint64_t chunkId, bool registeringOnly = false);
+
+/// Reconciles a stale report's conflicting disk flag without changing the known version.
+/// Queries only this connection; parts temporarily locked by workers are retried.
+/// @return True if a refresh was queued or reconciliation belongs to the identity backend;
+///         false if the caller must apply the conservative disk-flag fallback.
+bool matocsserv_refresh_chunk_disk_state(matocsserventry *server, uint64_t chunkId,
+                                         ChunkPartType partType);
+
+/// Maximum peer visits, pending-key visits and part checks combined per invocation.
+constexpr std::size_t kDiskStateRefreshWorkLimit = 256;
+
+/// Maximum chunk IDs awaiting disk-state refresh replies per connection.
+constexpr std::size_t kDiskStateRefreshOutstandingLimit = 128;
+
+/// Pause new refresh queries when a connection has this many queued output packets.
+constexpr std::size_t kDiskStateRefreshOutputLimit = 8;
+
+/// Processes a bounded refresh slice and returns the number of work units consumed.
+std::size_t matocsserv_process_disk_state_refreshes(std::chrono::microseconds timeBudget,
+                                                    SteadyTimePoint now);
+
+// Socket-free fixture support; connection internals remain private to matocsserv.cc.
+namespace matocsserv_test {
+matocsserventry *create_connection(csdbentry &entry, uint32_t version);
+void destroy_connection(matocsserventry *server);
+std::vector<std::vector<uint8_t>> take_output_packets(matocsserventry *server);
+void rehash_disk_state_refreshes(matocsserventry *server);
+void fill_output_packets(matocsserventry *server);
+void expire_disk_state_refresh(matocsserventry *server, uint64_t chunkId, SteadyTimePoint now);
+std::size_t pending_disk_state_refreshes(const matocsserventry *server);
+// Inject a missing reply count while retaining the connection targets.
+void clear_chunk_query_reply_count(uint64_t chunkId);
+}  // namespace matocsserv_test
+
+/*! \brief Maximum number of deferred client waits. */
+uint32_t matocsserv_get_on_demand_chunk_query_waiter_limit();
+
+/// Maximum number of chunk records one pull-registration window may admit per
+/// chunkserver. This bounds the per-connection queue independently of the
+/// operator-selected bulk size and window.
+constexpr uint32_t kMaxChunkRegistrationInFlightChunks = 100000;
+
+/// Limits a requested pull-registration window so it never admits more than
+/// kMaxChunkRegistrationInFlightChunks records for the given bulk size.
+/// Exposed to pin the configuration safety limit in unit tests.
+uint32_t matocsserv_limit_chunk_registration_window(uint32_t bulkSize, uint32_t requestedWindow);
+
+/*!
+ * \brief Groups chunk ids for SAU_MATOCS_QUERY_CHUNKS packets.
+ *
+ * A chunkserver drops the connection on any packet above
+ * kMaxMasterToChunkserverPacketSize, and the number of chunks waiting on a
+ * location is bounded only by ON_DEMAND_CHUNK_QUERY_LIMIT, so the ids cannot
+ * all go out together. Each returned group is small enough that the packet
+ * built from it fits; every id appears exactly once, in the order given.
+ *
+ * Exposed for testing: the volume needed to overflow a packet is a cluster's
+ * worth of clients blocking at the same instant, which a system test cannot
+ * reproduce.
+ */
+std::vector<std::vector<uint64_t>> matocsserv_split_chunk_query_ids(
+    const std::vector<uint64_t> &chunkIds);

@@ -245,6 +245,87 @@ chunkserver disk usage to determine most fitting chunkserver. Heavy loaded
 chunkservers will be picked for operations less frequently. (default is 0,
 correct values are in range from 0 to 0.5)
 
+*ON_DEMAND_CHUNK_QUERY_TIMEOUT_MS*:: Maximum time in milliseconds to wait for
+on-demand chunk-location replies (default is 2000, minimum is 100). While chunk
+registration is incomplete, reads of unreadable chunks use the locations
+available when the query finishes or times out. Once all connected inventories
+finish registering, new requests use known locations without starting or joining
+discovery queries. During inventory recovery, in-place version-changing writes
+and truncates also query unreported replicas before starting their mutation.
+These mutations require successful discovery; an expired query does not authorize
+a version change.
+Replies that contain temporarily busy parts also leave discovery inconclusive:
+required mutations receive a retryable error and can try again once those parts
+are available. Reads still use the locations available when the query resolves.
++
+Background repair queries registering chunkservers in the same way before it
+copies a missing part. When the answers confirm that the part exists, repair
+does not copy it, and a registering chunkserver receives a copy only after it
+confirmed that it holds no other part of that chunk. Without a complete answer,
+repair can still copy the part to a chunkserver that finished registering, which
+may create an extra copy of a part that was only unreported; it avoids
+chunkservers whose inventories are incomplete, and if no other chunkserver fits,
+it waits for a later complete answer or for those inventories to finish. While
+any inventory is incomplete, parts on disks marked for removal still move, but
+only to chunkservers that finished registering; ordinary balancing between
+chunkservers waits until all inventories complete.
+
+*ON_DEMAND_CHUNK_QUERY_LIMIT*:: Maximum number of chunk ids being resolved by
+on-demand queries at the same time (default is 10000). Setting it to 0 disables
+queries. When the limit is reached, reads use currently known locations;
+mutations that still require discovery fail with a retryable error before
+changing versions. The master logs once per saturation episode and counts
+rejections in metadata_chunk_location_query_total. When queries are enabled,
+background repair uses a quarter of this limit, and at least one query. When
+that share is in use, a chunk one failure from loss does not wait for a query:
+when the chunk loop plans its repair, it may copy the part to chunkservers that
+finished registering, as without a complete answer. Other repairs wait for a
+later pass. With queries disabled, repair avoids chunkservers whose
+inventories are incomplete.
++
+For memory safety, at most 100000 client operations may be deferred across
+all queries. Reaching this cap uses the same read fallback and mutation refusal
+behavior as reaching the query limit.
+
+*CHUNK_REGISTRATION_BULK_SIZE*:: Number of chunks per bulk this master
+dictates to chunkservers registering through the master-driven (pull)
+protocol (default is 1000, range 1..100000). Together with
+*CHUNK_REGISTRATION_WINDOW*, it can admit no more than 100000 chunks per
+chunkserver at a time.
+
+*CHUNK_REGISTRATION_WINDOW*:: Number of registration bulks a chunkserver may
+have in flight before waiting for this master's credit grants (default is 4,
+minimum is 1). Its effective value is capped so that
+CHUNK_REGISTRATION_WINDOW x CHUNK_REGISTRATION_BULK_SIZE never exceeds 100000;
+the master logs a warning when it clamps a configured value.
+
+*CHUNK_REGISTRATION_CHUNKS_PER_SECOND*:: Global chunk-registration ingest
+budget, in chunks per second, shared by all chunkservers registering through
+the pull protocol. Protects the master from a registration flood when many
+chunkservers reconnect at once (e.g. right after a failover). The default is a
+conservative starting point of 500000 chunks per second, not a throughput
+promise or a hardware-independent optimum. Setting it to 0 disables pacing.
+With that setting, the master logs a warning at startup and reload, and each
+unpaced registration is counted by the metadata_chunk_registration_total metric.
++
+The budget is a shared pool, not a per-server quota, and normally limits the
+rate at which registration work is admitted across all chunkservers. However,
+the opening window is handled differently: when the budget is unlimited, it
+is granted immediately rather than paced.
+With the default values, this allows 4000 chunks per chunkserver to be
+enqueued immediately, so N chunkservers reconnecting at once can enqueue
+N x 4000 chunks. A chunkserver sends each bulk only when it holds a credit;
+after the opening window the master grants one more each time it finishes
+processing a bulk. This bounds the work in flight to
+CHUNK_REGISTRATION_WINDOW x CHUNK_REGISTRATION_BULK_SIZE per chunkserver,
+capped at 100000 chunks.
+When a non-zero budget is configured, the opening window is also subject to
+the budget and is released at the configured rate, removing the initial burst.
+The default is shared across the whole cluster, not per chunkserver. Override
+it only after measuring registration throughput and client-operation latency in
+a representative environment. Avoid setting it too low, as registration after
+a failover can then take substantially longer.
+
 *PRIORITIZE_DATA_PARTS*:: When set, master server will prioritize data parts in
 EC goals to land in the chunkservers with higher percentage of available space.
 Could cause parities landing always in the same chunkservers if the cluster is
@@ -258,6 +339,11 @@ events loop. Smaller values could reduce latency at the cost of CPU usage
 *ENABLE_PROMETHEUS (EXPERIMENTAL)*:: Whether to enable Prometheus support and
 metric collection. Note that this requires compiling with Prometheus support.
 Set to either 1 to enable, or 0 to disable (default is 0)
++
+During chunk registration, the exported metrics include pending query ids and
+deferred client operations, active pull registrations, and the current
+registration-budget utilisation ratio. Query timeout and limit rejections are
+counted by metadata_chunk_location_query_total.
 
 *PROMETHEUS_HOST (EXPERIMENTAL)*:: Host address where Prometheus metric data
 can be collected, must be in the format of HOST:PORT (default 0.0.0.0:9499)
@@ -323,6 +409,17 @@ loop can increase according to *CHUNKS_LOOP_MAX_CPS*.
 Deletion limits are defined as 'soft' and 'hard' limit. When number of chunks
 to delete increases from loop to loop then current limit can be temporary
 increased above soft limit, but never above hard limit.
+
+After startup or promotion, existing-chunk version increases and initial
+client-assisted EC truncates receive LOCKED for three default chunkserver retry
+periods (currently 15 seconds). The fixed window is not extended by
+reconnections, and these replies do not consume the mount's normal I/O retry
+budget. With sequential chunk IDs, chunks created after activation are exempt,
+including later writes and truncates. Reads follow normal admission rules;
+after the window, redundancy and discovery checks apply normally. A longer configured
+reconnection delay, MASTER_TIMEOUT-based failure detection, or slow connections
+can leave late parts stale. Transport and storage errors retain normal retry
+limits.
 
 == REPORTING BUGS
 

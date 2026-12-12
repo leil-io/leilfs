@@ -1264,6 +1264,7 @@ protected:
 	struct QueryReply {
 		std::vector<ChunkWithVersionAndType> found;
 		std::vector<ChunkWithType> busy;
+		uint8_t discoveryReady = 0;
 	};
 
 	QueryReply decode(const MessageBuffer &response,
@@ -1271,7 +1272,8 @@ protected:
 		uint64_t generation = 0;
 		std::vector<uint64_t> ids;
 		QueryReply reply;
-		cstoma::queryChunks::deserialize(response, generation, ids, reply.found, reply.busy);
+		cstoma::queryChunks::deserialize(response, generation, ids, reply.found, reply.busy,
+		                                 reply.discoveryReady);
 		EXPECT_EQ(generation, kGeneration);
 		EXPECT_EQ(ids, expectedIds);
 		return reply;
@@ -1365,28 +1367,25 @@ TEST_F(MasterConnQueryTests, ReleasedPartReportsItsFreshVersionOnRetry) {
 
 }  // namespace
 
-// A peer that takes the inventory gets the reply it always got. A metadata server that asked
-// for the identity asks instead of taking an inventory, so its reply also says whether the
-// startup scan had ended: while it runs, a part that is not found may only not be read yet.
-TEST_F(MasterConnQueryTests, ReplyToAnIdentityServerSaysWhetherTheStartupScanHadEnded) {
-	const auto scanEndedInReply = [&] {
-		uint64_t generation = 0;
-		std::vector<uint64_t> ids;
-		std::vector<ChunkWithVersionAndType> found;
-		std::vector<ChunkWithType> busy;
-		uint8_t scanEnded = 0xFF;
-		cstoma::queryChunks::deserialize(query(), generation, ids, found, busy, scanEnded);
-		EXPECT_EQ(generation, kGeneration);
-		EXPECT_TRUE(found.empty());
-		return scanEnded;
-	};
+// Both inventory and identity connections must distinguish an unscanned miss.
+TEST_F(MasterConnQueryTests, BothBackendsReceiveScanReadiness) {
+	for (const bool sendInventory : {true, false}) {
+		masterConn_.setSendInventory(sendInventory);
+		gScansInProgress.store(1);
+		const auto scanning = decode(query());
+		EXPECT_TRUE(scanning.found.empty());
+		EXPECT_EQ(scanning.discoveryReady, 0);
+		gScansInProgress.store(0);
+		EXPECT_EQ(decode(query()).discoveryReady, 1);
+	}
+}
 
-	// The existing reply, also while a scan runs: its form does not change.
+TEST_F(MasterConnQueryTests, AvailablePartsRemainVisibleWhileScanning) {
+	ASSERT_NE(addPart(ChunkState::Available), nullptr);
 	gScansInProgress.store(1);
-	EXPECT_TRUE(found(query()).empty());
-
-	masterConn_.setSendInventory(false);
-	EXPECT_EQ(scanEndedInReply(), 0);
+	const auto reply = decode(query());
 	gScansInProgress.store(0);
-	EXPECT_EQ(scanEndedInReply(), 1);
+	ASSERT_EQ(reply.found.size(), 1U);
+	EXPECT_EQ(reply.found.front(), ChunkWithVersionAndType(kChunkId, kVersion, ChunkPartType()));
+	EXPECT_EQ(reply.discoveryReady, 0);
 }

@@ -72,12 +72,19 @@ bool chunk_get_lock_state(uint64_t chunkid, uint32_t &lockid, uint32_t &lockedto
 bool chunk_exists(uint64_t chunkid);
 
 #ifndef METARESTORE
+/// Discards the last lookup when registry connections change, so the next lookup checks parts.
+void chunk_invalidate_last_lookup();
+
 /// True when the chunk's copies changed since the last version operation completed, so the
 /// next write must bump the version first. False for an unknown chunk.
 bool chunk_needs_version_increase(uint64_t chunkid);
 /// For tests only: the chunk loop's sweep of the bucket of @p chunkid, run at once by a worker of
 /// its own. It erases from a bucket the loop's own worker may stand in, so nothing else calls it.
 void chunk_test_sweep_bucket(uint64_t chunkid);
+/// For tests only: background maintenance planning of one chunk by a worker of its own.
+void chunk_test_plan_jobs(uint64_t chunkid, uint16_t serverCount);
+/// For tests only: plans repair for every chunk whose location query has been answered.
+std::size_t chunk_test_plan_answered_repairs(uint16_t serverCount);
 
 /// Marks a cached chunk as owing a version increase without changing its parts or lock.
 /// For a backend restoring the requirement on re-entry; an unknown chunk is ignored.
@@ -125,6 +132,18 @@ uint8_t chunk_set_next_chunkid(uint64_t nextChunkIdToBeSet);
 #ifdef METARESTORE
 void chunk_dump(void);
 #else
+struct ChunkPartState {
+	uint32_t chunkVersion{};
+	uint32_t partVersion{};
+	bool valid{};
+	bool busy{};
+	bool todel{};
+};
+
+/// Reads a known part's version and flags; false if the chunk or part is absent.
+bool chunk_get_part_state(matocsserventry *server, uint64_t chunkId, ChunkPartType type,
+                          ChunkPartState &state);
+
 /// One stored part named by its chunkserver, the currency between a backend that keeps
 /// locations outside memory and the in-memory chunk table. The csdbentry outlives connections,
 /// so a location stays valid across a reconnect; its eptr says whether the server is live.
@@ -217,9 +236,8 @@ struct ChunkMutationPlan {
 	uint8_t goal = 0;
 	/// The new chunk length of a truncate.
 	uint32_t length = 0;
-	/// A part the operation addresses, by the chunkserver's registry id and address: a plan
-	/// applied after a KV commit outlives the connections it was made on, and a registry id can
-	/// be freed and reused meanwhile, so the address names the server and the id confirms it.
+	/// A planned destination bound to its server and connection. A deferred plan may outlive
+	/// that connection, even when the registry ID and address are unchanged.
 	struct Part {
 		/// The chunkserver's id in the chunkserver registry.
 		uint16_t csid = 0;
@@ -228,6 +246,8 @@ struct ChunkMutationPlan {
 		uint16_t port = 0;
 		/// The part type on that chunkserver.
 		ChunkPartType type;
+		/// Connection on which this destination was selected.
+		uint32_t connectionGeneration = 0;
 	};
 	/// The parts the operation addresses: a created chunk's, or the valid parts of the chunk the
 	/// request named.
@@ -253,10 +273,16 @@ void chunk_report_failed_operation(uint64_t chunkid, uint8_t operation);
 /// made, which only an apply deferred past a KV commit can see.
 bool chunk_apply_mutation_plan(const ChunkMutationPlan &plan, uint8_t &operation);
 
+/// Observes each plan without changing the registry. Returns OK to continue or an error
+/// to veto a valid plan before mutation; a failed plan retains its original error.
+using ChunkMutationCheck = std::function<uint8_t(const ChunkMutationPlan &)>;
+
 uint8_t chunk_multi_modify(uint64_t ochunkid, uint32_t *lockid, uint8_t goal, bool quota_exceeded,
-                           uint8_t *opflag, uint64_t *nchunkid, uint32_t min_server_version);
-uint8_t chunk_multi_truncate(uint64_t ochunkid, uint32_t lockid, uint32_t length,
-		uint8_t goal, bool denyTruncatingParityParts, bool quota_exceeded, uint64_t *nchunkid);
+                           uint8_t *opflag, uint64_t *nchunkid, uint32_t min_server_version,
+                           const ChunkMutationCheck &beforeMutation = {});
+uint8_t chunk_multi_truncate(uint64_t ochunkid, uint32_t lockid, uint32_t length, uint8_t goal,
+                             bool denyTruncatingParityParts, bool quota_exceeded,
+                             uint64_t *nchunkid, const ChunkMutationCheck &beforeMutation = {});
 void chunk_stats(uint32_t *del,uint32_t *repl);
 uint32_t get_chunk_info_serialized_size();
 void chunk_store_info(uint8_t *buff);
@@ -338,6 +364,9 @@ size_t chunk_reclaim_unreferenced(size_t budget, const std::function<bool(uint64
 /// True when memory holds a valid part of @p chunkid on @p server at the chunk's version, so a
 /// backend can skip re-verifying a copy this process itself created after the server returned.
 bool chunk_server_holds_valid_part(uint64_t chunkid, matocsserventry *server);
+/// The same check for one specific part, including operation-owned BUSY copies.
+bool chunk_server_holds_valid_part(uint64_t chunkid, matocsserventry *server,
+                                   ChunkPartType partType);
 
 /// Ticks of chunk_jobs_main that one pass over the in-memory chunk table takes, derived from the
 /// hash size and the configured steps per tick; a backend paging its own records paces itself
@@ -354,6 +383,9 @@ bool chunk_maintenance_enabled();
 /// Whether the startup delay of chunk operations (OPERATIONS_DELAY_INIT) has passed; chunk
 /// backends use this readiness gate for maintenance admission.
 bool chunk_operations_delay_passed();
+/// Lets background repair act on a finished chunk-location query it was waiting for.
+/// @param complete All queried peers answered after scanning, with no busy part.
+void chunk_repair_discovery_resolved(uint64_t chunkId, bool complete);
 /// Optimize a copies calculation using the engine's applied policy and assignment cache.
 void chunk_optimize_copies(ChunkCopiesCalculator &calculator);
 

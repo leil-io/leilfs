@@ -38,6 +38,11 @@ struct csdbentry {
 	matocsserventry *eptr;                   /*!< Handle to chunkserver. */
 
 	uint16_t csid;
+	// Fits beside the write flag in the cached part's existing 32-bit storage.
+	static constexpr uint32_t kConnectionGenerationBits = 31;
+	static constexpr uint32_t kMaxConnectionGeneration =
+	    (uint32_t{1} << kConnectionGenerationBits) - 1;
+	uint32_t connectionGeneration = 0;  ///< Incarnation of this registry ID's connection.
 
 	MediaLabel label;
 
