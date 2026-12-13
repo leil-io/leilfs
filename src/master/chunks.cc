@@ -2075,7 +2075,6 @@ uint8_t chunk_apply_modification(uint32_t ts, uint64_t oldChunkId, uint32_t lock
 
 #ifndef METARESTORE
 ChunkRepairPlan chunk_plan_repair(uint64_t ochunkid, uint8_t correct_only) {
-	uint32_t best_version;
 	Chunk *c;
 
 	if (ochunkid == 0) { return {}; }
@@ -2088,8 +2087,7 @@ ChunkRepairPlan chunk_plan_repair(uint64_t ochunkid, uint8_t correct_only) {
 	if (c->isLocked()) { return {}; }
 
 	// calculators will be sorted by decreasing keys, so highest version will be first.
-	std::map<uint32_t, ChunkCopiesCalculator, std::greater<uint32_t>> calculators;
-	best_version = 0;
+	ChunkCopiesByVersion calculators;
 	for (const auto &part : c->parts) {
 		// ignore chunks which are being deleted
 		if (part.state != ChunkPart::DEL) {
@@ -2097,27 +2095,30 @@ ChunkRepairPlan chunk_plan_repair(uint64_t ochunkid, uint8_t correct_only) {
 			calculator.addPart(part.type, matocsserv_get_label(part.server()));
 		}
 	}
+	return chunk_plan_repair_from_copies(calculators, c->version, correct_only);
+}
+
+ChunkRepairPlan chunk_plan_repair_from_copies(const ChunkCopiesByVersion &calculators,
+                                              uint32_t currentVersion, uint8_t correctOnly) {
+	uint32_t bestVersion = 0;
 	// find best version which can be recovered
 	// calculators are sorted by decreasing keys, so highest version will be first.
-	for (auto &version_and_calculator : calculators) {
-		uint32_t version = version_and_calculator.first;
-		ChunkCopiesCalculator &calculator = version_and_calculator.second;
-		chunk_optimize_copies(calculator);
+	for (const auto &[version, calculator] : calculators) {
 		// calculator.isRecoveryPossible() won't work below, because target goal is empty.
 		if (calculator.getFullCopiesCount() > 0) {
-			best_version = version;
+			bestVersion = version;
 			break;
 		}
 	}
 	// current version is readable
-	if (best_version == c->version) { return {}; }
+	if (bestVersion == currentVersion) { return {}; }
 	// didn't find sensible chunk
-	if (best_version == 0) {
-		if (correct_only == 1) { return {}; }
+	if (bestVersion == 0) {
+		if (correctOnly == 1) { return {}; }
 		return {.action = ChunkRepairAction::kEraseReference};
 	}
 
-	return {.action = ChunkRepairAction::kSetVersion, .version = best_version};
+	return {.action = ChunkRepairAction::kSetVersion, .version = bestVersion};
 }
 
 bool chunk_apply_repair_plan(uint8_t goal, uint64_t ochunkid, const ChunkRepairPlan &plan) {

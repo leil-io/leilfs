@@ -78,7 +78,8 @@ public:
 	 * As by-product this functions also computes chunk state (executes evalRedundancyLevel)
 	 * and stores number or required chunk ops for later use.
 	 *
-	 * All query functions might be used only after this function has been executed.
+	 * All query functions might be used only after this function has been executed, except
+	 * getFullCopiesCount().
 	 */
 	void optimize(bool useLinearAssignmentOptimizer = true,
 	              LinearAssignmentCache *linearAssignmentCache =
@@ -178,6 +179,8 @@ public:
 	 * For standard type each chunk contains full copy of chunk data so each chunk part is
 	 * included in final count.
 	 * For xorN we need all N chunk parts for full copy of chunk data and we count them as one.
+	 *
+	 * The count comes from the available parts alone, so it does not need optimize() first.
 	 *
 	 * \return Number of full copies of chunk data.
 	 */
