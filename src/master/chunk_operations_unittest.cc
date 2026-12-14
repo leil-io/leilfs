@@ -27,8 +27,11 @@
 
 #include <gtest/gtest.h>
 
+#include "common/chunk_copies_calculator.h"
 #include "common/event_loop.h"
+#include "common/media_label.h"
 #include "common/saunafs_version.h"
+#include "common/slice_traits.h"
 #include "config/cfg.h"
 #include "errors/leil_error_codes.h"
 #include "master/chunk_operations_in_memory.h"
@@ -846,4 +849,72 @@ TEST_F(IdleChunkSweepTest, TheInMemoryBackendKeepsAnIdleChunk) {
 	chunk_test_sweep_bucket(17);
 	EXPECT_TRUE(chunk_exists(17));
 	EXPECT_EQ(removals, 0U);
+}
+
+// The repair choice from the parts of a chunk counted per version. The chunk of these tests is
+// at version 3 and its parts are of ec(2,1), where two parts are a full copy and one is not.
+
+namespace {
+
+/// A calculator that holds the given parts of an ec(2,1) chunk.
+ChunkCopiesCalculator ec21Parts(std::initializer_list<int> parts) {
+	ChunkCopiesCalculator calculator;
+	for (const int part : parts) {
+		calculator.addPart(slice_traits::ec::ChunkPartType(2, 1, part), MediaLabel("A"));
+	}
+	return calculator;
+}
+
+}  // namespace
+
+TEST(ChunkRepairPlanFromCopiesTest, TheHighestVersionWithAFullCopyIsAdopted) {
+	// Version 3 has one part. Versions 2 and 1 are both complete: the higher one is taken.
+	const ChunkCopiesByVersion calculators{
+	    {3, ec21Parts({0})}, {2, ec21Parts({0, 1})}, {1, ec21Parts({0, 1})}};
+
+	const auto plan = chunk_plan_repair_from_copies(calculators, 3, 0);
+	EXPECT_EQ(plan.action, ChunkRepairAction::kSetVersion);
+	EXPECT_EQ(plan.version, 2U);
+
+	// A repair that only corrects versions adopts it too.
+	const auto correctOnlyPlan = chunk_plan_repair_from_copies(calculators, 3, 1);
+	EXPECT_EQ(correctOnlyPlan.action, ChunkRepairAction::kSetVersion);
+	EXPECT_EQ(correctOnlyPlan.version, 2U);
+}
+
+TEST(ChunkRepairPlanFromCopiesTest, NothingChangesWhenTheCurrentVersionIsTheHighestWithAFullCopy) {
+	// Version 2 is complete too, but the chunk's own version already is.
+	const ChunkCopiesByVersion calculators{{3, ec21Parts({0, 1})}, {2, ec21Parts({0, 1})}};
+
+	EXPECT_EQ(chunk_plan_repair_from_copies(calculators, 3, 0).action,
+	          ChunkRepairAction::kUnchanged);
+}
+
+TEST(ChunkRepairPlanFromCopiesTest, ANewerVersionWithAFullCopyWinsOverTheCurrentOne) {
+	// The chunk's own version 3 is complete, and so is version 4: the newer one is taken.
+	const ChunkCopiesByVersion calculators{{4, ec21Parts({0, 1})}, {3, ec21Parts({0, 1})}};
+
+	const auto plan = chunk_plan_repair_from_copies(calculators, 3, 0);
+	EXPECT_EQ(plan.action, ChunkRepairAction::kSetVersion);
+	EXPECT_EQ(plan.version, 4U);
+}
+
+TEST(ChunkRepairPlanFromCopiesTest, WithoutAFullCopyTheReferenceIsErasedUnlessCorrectOnly) {
+	// One part at each version: parts of different versions do not make a copy together.
+	const ChunkCopiesByVersion calculators{{3, ec21Parts({0})}, {2, ec21Parts({1})}};
+
+	EXPECT_EQ(chunk_plan_repair_from_copies(calculators, 3, 0).action,
+	          ChunkRepairAction::kEraseReference);
+
+	// A repair that only corrects versions leaves a chunk it cannot recover as it is.
+	EXPECT_EQ(chunk_plan_repair_from_copies(calculators, 3, 1).action,
+	          ChunkRepairAction::kUnchanged);
+}
+
+TEST(ChunkRepairPlanFromCopiesTest, AChunkWithNoPartIsErasedUnlessCorrectOnly) {
+	const ChunkCopiesByVersion noParts;
+
+	EXPECT_EQ(chunk_plan_repair_from_copies(noParts, 3, 0).action,
+	          ChunkRepairAction::kEraseReference);
+	EXPECT_EQ(chunk_plan_repair_from_copies(noParts, 3, 1).action, ChunkRepairAction::kUnchanged);
 }

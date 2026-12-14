@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -286,6 +287,16 @@ struct ChunkRepairPlan {
 
 /// Computes repair work without changing the in-memory chunk registry.
 ChunkRepairPlan chunk_plan_repair(uint64_t ochunkid, uint8_t correct_only);
+
+/// The parts of a chunk counted per version, the highest version first.
+using ChunkCopiesByVersion = std::map<uint32_t, ChunkCopiesCalculator, std::greater<uint32_t>>;
+
+/// The repair choice of chunk_plan_repair() once a chunk's parts are counted per version in
+/// @p calculators: the highest version with a full copy wins, nothing changes when that is
+/// @p currentVersion, and with none the reference is erased unless @p correctOnly is 1. KV
+/// backends call it with parts they count themselves.
+ChunkRepairPlan chunk_plan_repair_from_copies(const ChunkCopiesByVersion &calculators,
+                                              uint32_t currentVersion, uint8_t correctOnly);
 
 /// Applies an exact plan produced by chunk_plan_repair().
 bool chunk_apply_repair_plan(uint8_t goal, uint64_t ochunkid, const ChunkRepairPlan &plan);
