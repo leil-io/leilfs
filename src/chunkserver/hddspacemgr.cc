@@ -2783,6 +2783,16 @@ void hddDiskRandomizeChunksForTests(IDisk *disk) {
 
 /* initialization */
 
+/// Whether the attributes of a part's copy at version on disk can be read.
+/// The copy is looked at through a chunk of its own, which is never recorded.
+static bool hddCopyAttributesReadable(IDisk *disk, uint64_t chunkId,
+                                      ChunkPartType chunkType, uint32_t version) {
+	const std::unique_ptr<IChunk> copy(disk->instantiateNewConcreteChunk(chunkId, chunkType));
+	copy->setVersion(version);
+	// Not as a scan: a disk records what a scan reads of a part's layout.
+	return hddUpdateChunkAttributesWithRetry(disk, copy.get(), false) == SAUNAFS_STATUS_OK;
+}
+
 static inline void hddAddChunkFromDiskScan(IDisk *disk,
                                            const std::string &fullname,
                                            uint64_t chunkId, uint32_t version,
@@ -2829,6 +2839,17 @@ static inline void hddAddChunkFromDiskScan(IDisk *disk,
 			} else if (!disk->isReadOnly()) {
 				unlink(fullname.c_str());
 			}
+			hddChunkRelease(chunk);
+			return;
+		}
+
+		// Only a newer copy whose attributes can be read replaces the copy in
+		// use: deleting that one first would lose it to a newer copy whose
+		// data file is missing.
+		if (!hddCopyAttributesReadable(disk, chunkId, chunkType, version)) {
+			safs::log_warn("hddAddChunkFromDiskScan: keeping {}, as the attributes of the newer "
+			               "copy {} could not be read",
+			               chunk->fullMetaFilename(), fullname);
 			hddChunkRelease(chunk);
 			return;
 		}
