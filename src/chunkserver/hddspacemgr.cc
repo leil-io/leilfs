@@ -2837,7 +2837,12 @@ static inline void hddAddChunkFromDiskScan(IDisk *disk,
 				               "could not be read",
 				               fullname, chunk->fullMetaFilename());
 			} else if (!disk->isReadOnly()) {
-				unlink(fullname.c_str());
+				// Through the disk, as the copy in use is deleted below, so that
+				// the data file goes with the metadata file.
+				const std::unique_ptr<IChunk> copy(
+				    disk->instantiateNewConcreteChunk(chunkId, chunkType));
+				copy->setVersion(version);
+				disk->unlinkChunk(copy.get());
 			}
 			hddChunkRelease(chunk);
 			return;
