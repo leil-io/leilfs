@@ -39,6 +39,7 @@
 #include "chunkserver/hddspacemgr.h"
 #include "common/chunk_version_with_todel_flag.h"
 #include "common/slice_traits.h"
+#include "protocol/SFSCommunication.h"
 #include "unittests/TemporaryDirectory.h"
 
 // Existing disk-maintenance entry points; no test-only production API is needed.
@@ -309,17 +310,18 @@ protected:
 		std::string data;
 	};
 
-	/// The names a copy of kChunkId at version has on disk.
-	static CopyFiles filesOf(IDisk *disk, uint32_t version) {
-		const std::unique_ptr<IChunk> copy(
-		    disk->instantiateNewConcreteChunk(kChunkId, ChunkPartType()));
+	/// The names a copy of the part at version has on disk.
+	static CopyFiles filesOf(IDisk *disk, uint32_t version, ChunkPartType type = ChunkPartType(),
+	                         uint64_t id = kChunkId) {
+		const std::unique_ptr<IChunk> copy(disk->instantiateNewConcreteChunk(id, type));
 		copy->setVersion(version);
 		return {copy->fullMetaFilename(), copy->fullDataFilename()};
 	}
 
 	/// Writes an empty copy: a metadata file and, if withData, a data file.
-	static CopyFiles writeCopy(IDisk *disk, uint32_t version, bool withData = true) {
-		auto files = filesOf(disk, version);
+	static CopyFiles writeCopy(IDisk *disk, uint32_t version, bool withData = true,
+	                           ChunkPartType type = ChunkPartType()) {
+		auto files = filesOf(disk, version, type);
 		std::filesystem::create_directories(std::filesystem::path(files.meta).parent_path());
 		std::ofstream(files.meta).flush();
 		if (withData) {
@@ -330,11 +332,17 @@ protected:
 	}
 
 	/// The copy in use, as {owner, version}, or {nullptr, 0} if none.
-	static std::pair<IDisk *, uint32_t> copyInUse() {
+	static std::pair<IDisk *, uint32_t> copyInUse(ChunkPartType type = ChunkPartType(),
+	                                              uint64_t id = kChunkId) {
 		std::lock_guard chunksMapLockGuard(gChunksMapMutex);
-		auto it = gChunksMap.find(makeChunkKey(kChunkId, ChunkPartType()));
+		auto it = gChunksMap.find(makeChunkKey(id, type));
 		if (it == gChunksMap.end()) { return {nullptr, 0}; }
 		return {it->second->owner(), it->second->version()};
+	}
+
+	static void setReadOnly(IDisk *disk) {
+		std::lock_guard disksLock(gDisksMutex);
+		disk->setIsReadOnly(true);
 	}
 
 	static size_t listedParts(IDisk *disk) {
@@ -393,6 +401,69 @@ TEST_F(RegistrationDiskScanCopyTests, DeletesBothFilesOfACopyNoNewerThanTheOneIn
 	EXPECT_FALSE(std::filesystem::exists(olderFiles.data));
 	EXPECT_EQ(1U, listedParts(newer));
 	EXPECT_EQ(0U, listedParts(older));
+}
+
+TEST_F(RegistrationDiskScanCopyTests, KeepsAReplacedCopyOnAReadOnlyDisk) {
+	IDisk *older = addDisk("older");
+	const auto olderFiles = writeCopy(older, 1);
+	scan(older);
+	setReadOnly(older);
+
+	// The scanned disk is writable; the one holding the copy in use is not.
+	IDisk *newer = addDisk("newer");
+	writeCopy(newer, 2);
+	scan(newer);
+
+	EXPECT_EQ(std::make_pair(newer, 2U), copyInUse());
+	EXPECT_TRUE(std::filesystem::exists(olderFiles.meta));
+	EXPECT_TRUE(std::filesystem::exists(olderFiles.data));
+}
+
+TEST_F(RegistrationDiskScanCopyTests, DeletesAReplacedCopyOnAWritableDiskWhenTheScannedIsReadOnly) {
+	IDisk *older = addDisk("older");
+	const auto olderFiles = writeCopy(older, 1);
+	scan(older);
+
+	// The scanned disk is read-only; the one holding the copy in use is not.
+	IDisk *newer = addDisk("newer");
+	setReadOnly(newer);
+	writeCopy(newer, 2);
+	scan(newer);
+
+	EXPECT_EQ(std::make_pair(newer, 2U), copyInUse());
+	EXPECT_FALSE(std::filesystem::exists(olderFiles.meta));
+	EXPECT_FALSE(std::filesystem::exists(olderFiles.data));
+}
+
+TEST_F(RegistrationDiskScanCopyTests, TruncateRefusesToGrowASlicePartPastItsMaximum) {
+	const std::vector<ChunkPartType> types = {slice_traits::xors::ChunkPartType(2, 1),
+	                                          slice_traits::ec::ChunkPartType(3, 2, 1)};
+	IDisk *disk = addDisk("disk");
+	for (const auto &type : types) { writeCopy(disk, 1, true, type); }
+	scan(disk);
+
+	for (const auto &type : types) {
+		SCOPED_TRACE(type.toString());
+		ASSERT_EQ(std::make_pair(disk, 1U), copyInUse(type));
+		const auto files = filesOf(disk, 1, type);
+		const std::unique_ptr<IChunk> part(disk->instantiateNewConcreteChunk(kChunkId, type));
+		// One byte past what a part of its type can hold, within the chunk size.
+		const uint32_t pastMaximum = part->maxBlocksInFile() * SFSBLOCKSIZE + 1;
+		ASSERT_LE(pastMaximum, SFSCHUNKSIZE);
+
+		EXPECT_EQ(SAUNAFS_ERROR_WRONGSIZE, hddTruncate(kChunkId, 1, type, 2, pastMaximum));
+		EXPECT_EQ(SAUNAFS_ERROR_WRONGSIZE,
+		          hddDuplicateTruncate(kChunkId, 1, 2, type, kChunkId + 1, 1, pastMaximum));
+
+		// Refused before anything changed: the part keeps its version and
+		// files, and no copy was made.
+		EXPECT_EQ(std::make_pair(disk, 1U), copyInUse(type));
+		EXPECT_TRUE(std::filesystem::exists(files.meta));
+		EXPECT_TRUE(std::filesystem::exists(files.data));
+		EXPECT_FALSE(std::filesystem::exists(filesOf(disk, 2, type).meta));
+		EXPECT_EQ(nullptr, copyInUse(type, kChunkId + 1).first);
+		EXPECT_FALSE(std::filesystem::exists(filesOf(disk, 1, type, kChunkId + 1).meta));
+	}
 }
 
 class RegistrationSweepTrackingTests : public RegistrationSweepTests {
