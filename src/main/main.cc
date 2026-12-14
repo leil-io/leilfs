@@ -796,18 +796,35 @@ void usage(const char *appname) {
 	exit(SAUNAFS_EXIT_STATUS_ERROR);
 }
 
-void makePidFile(const std::string &name) {
+/// Opens the pid file, still with the privileges the process started with,
+/// but leaves what it holds alone: see writePidFile().
+int openPidFile(const std::string &name) {
 	if (name.empty()) {
+		return -1;
+	}
+
+	const int fd = ::open(name.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		safs_pretty_syslog(LOG_WARNING, "failed to create pid file: %s",
+				name.c_str());
+	}
+	return fd;
+}
+
+/// Writes the process's pid into the file openPidFile() opened. Called once
+/// the instance lock is held, so that a start that fails to take it leaves
+/// the pid of the process holding it in place.
+void writePidFile(int fd) {
+	if (fd < 0) {
 		return;
 	}
 
-	std::ofstream ofs(name, std::ios_base::out | std::ios_base::trunc);
-	if (ofs.fail()) {
-		safs_pretty_syslog(LOG_WARNING, "failed to create pid file: %s",
-				name.c_str());
-		return;
+	const std::string pid = std::to_string(getpid()) + "\n";
+	if (::ftruncate(fd, 0) < 0 ||
+	    ::pwrite(fd, pid.data(), pid.size(), 0) != static_cast<ssize_t>(pid.size())) {
+		safs_pretty_errlog(LOG_WARNING, "failed to write pid file");
 	}
-	ofs << std::to_string(getpid()) << std::endl;
+	::close(fd);
 }
 
 /// (glibc specific) Tune glibc malloc arenas to avoid high virtual memory usage
@@ -872,6 +889,7 @@ int main(int argc,char **argv) {
 	std::string cfgfile = defaultCfgFile;
 	std::string usedFallbackCfgFile;
 	std::string pidfile;
+	int pidFd = -1;
 
 	prepareEnvironment();
 	mycrc32_init();
@@ -951,7 +969,7 @@ int main(int argc,char **argv) {
 		} else {
 			set_signal_handlers(0);
 		}
-		makePidFile(pidfile);
+		pidFd = openPidFile(pidfile);
 	}
 
 	if (cfgfile == defaultCfgFile && access(defaultCfgFile.c_str(), F_OK) != 0) {
@@ -1098,6 +1116,8 @@ int main(int argc,char **argv) {
 			return SAUNAFS_EXIT_STATUS_SUCCESS;
 		}
 	}
+
+	writePidFile(pidFd);
 
 
 #ifdef SFS_USE_MEMLOCK
