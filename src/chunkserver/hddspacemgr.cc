@@ -2277,6 +2277,14 @@ static int hddInternalTruncate(uint64_t chunkId, ChunkPartType chunkType,
 		return SAUNAFS_ERROR_WRONGVERSION;
 	}
 
+	// The chunk size bounds a standard part only: a part of a slice holds
+	// fewer blocks, and a data file grown past them is refused by the next
+	// lookup, which then deletes the part.
+	if ((length + SFSBLOCKSIZE - 1) / SFSBLOCKSIZE > chunk->maxBlocksInFile()) {
+		hddChunkRelease(chunk);
+		return SAUNAFS_ERROR_WRONGSIZE;
+	}
+
 	auto *disk = chunk->owner();
 	uint8_t *blockBuffer = getChunkBlockBuffer() + kCrcSize;
 	auto originalBlocks = chunk->blocks();
@@ -2503,6 +2511,12 @@ static int hddInternalDuplicateTruncate(uint64_t chunkId, uint32_t chunkVersion,
 
 	if (originalChunk->version() != chunkVersion && chunkVersion > 0) {
 		return SAUNAFS_ERROR_WRONGVERSION;
+	}
+
+	// As in hddInternalTruncate: a part of a slice holds fewer blocks than
+	// the chunk size allows.
+	if ((copyChunkLength + SFSBLOCKSIZE - 1) / SFSBLOCKSIZE > originalChunk->maxBlocksInFile()) {
+		return SAUNAFS_ERROR_WRONGSIZE;
 	}
 
 	if (copyChunkVersion == 0) {
