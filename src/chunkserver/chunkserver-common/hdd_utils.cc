@@ -229,7 +229,7 @@ int hddIOEnd(IChunk *chunk) {
 	return SAUNAFS_STATUS_OK;
 }
 
-int hddIOBegin(IChunk *chunk, int newFlag, uint32_t chunkVersion) {
+int hddIOBegin(IChunk *chunk, int newFlag, std::optional<uint32_t> chunkVersion) {
 	LOG_AVG_TILL_END_OF_SCOPE0("hddIOBegin");
 	TRACETHIS();
 	assert(chunk);
@@ -289,7 +289,8 @@ int hddIOBegin(IChunk *chunk, int newFlag, uint32_t chunkVersion) {
 			chunk->readaheadHeader();
 			uint8_t *crcData =
 			    gOpenChunks.getResource(chunk->metaFD()).crcData();
-			status = chunk->owner()->readChunkCrc(chunk, chunkVersion, crcData);
+			status = chunk->owner()->readChunkCrc(
+			    chunk, chunkVersion.value_or(chunk->version()), crcData);
 			if (status != SAUNAFS_STATUS_OK) {
 				int errmem = errno;
 				gOpenChunks.release(chunk->metaFD(), eventloop_time());

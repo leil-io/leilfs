@@ -575,6 +575,33 @@ TEST(DiskTests, ReloadAppliesTheReserveToDisksAlreadyInUse) {
 	EXPECT_TRUE(disk.needRefresh());
 }
 
+TEST(DiskTests, ReadChunkCrcChecksTheVersionAskedForEvenTheLargest) {
+	TemporaryDirectory dir("/tmp", "disk-read-crc-version");
+	CmrDisk disk(disk::Configuration(dir.name() + "/"));
+	CmrChunk chunk(1, slice_traits::standard::ChunkPartType(), ChunkState::Locked);
+	chunk.setOwner(&disk);
+	// A version change away from 0xFFFFFFFF sets the new version before it
+	// opens the part, whose header still holds the old one.
+	chunk.setVersion(2);
+
+	std::vector<uint8_t> header(chunk.getHeaderSize(), 0);
+	uint8_t *signature = header.data() + chunk.getSignatureOffset();
+	disk.serializeEmptyChunkSignature(&signature, chunk.id(), 0xFFFFFFFF, chunk.type(), &chunk);
+	const std::string path = dir.name() + "/meta";
+	std::ofstream(path, std::ios::binary)
+	    .write(reinterpret_cast<const char *>(header.data()), header.size());
+	const int fd = ::open(path.c_str(), O_RDONLY);
+	ASSERT_GE(fd, 0);
+	chunk.setMetaFD(fd);
+
+	std::vector<uint8_t> crc(chunk.getCrcBlockSize());
+	EXPECT_EQ(disk.readChunkCrc(&chunk, 0xFFFFFFFF, crc.data()), SAUNAFS_STATUS_OK);
+	EXPECT_EQ(disk.readChunkCrc(&chunk, 2, crc.data()), SAUNAFS_ERROR_IO);
+
+	chunk.setMetaFD(-1);
+	::close(fd);
+}
+
 TEST(DiskTests, ReloadRefusesADiskListThatFailsToRead) {
 	TemporaryDirectory dir("/tmp", "disk-reload-read-error");
 	const std::string line = dir.name() + "/";
