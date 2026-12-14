@@ -20,8 +20,11 @@
 
 #include <gtest/gtest.h>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
+#include <thread>
 #include <mutex>
 #include <set>
 #include <utility>
@@ -270,6 +273,108 @@ TEST_F(RegistrationDiskReloadTests, RecoveredDiskIsCountedAfterItsPreviousScanSe
 	EXPECT_FALSE(gDisks.front()->isDamaged());
 	EXPECT_EQ(IDisk::ScanState::kNeeded, gDisks.front()->scanState());
 	EXPECT_EQ(1, gScansInProgress.load());
+}
+
+class RegistrationDiskScanCopyTests : public RegistrationDiskReloadTests {
+protected:
+	static constexpr uint64_t kChunkId = 0x1234;
+
+	/// Adds the disk at directory_/name without scanning it.
+	IDisk *addDisk(const std::string &name) {
+		const auto path = directory_.name() + "/" + name + "/";
+		std::filesystem::create_directories(path);
+		EXPECT_EQ(2, manager().parseCfgLine(path));
+		return gDisks.back().get();
+	}
+
+	/// Scans a disk added with addDisk() to the end, as the chunkserver does:
+	/// hddCheckDisks() starts the scan, and joins it once it has finished.
+	void scan(IDisk *disk) {
+		hddCheckDisks();
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		while (true) {
+			{
+				std::lock_guard disksLock(gDisksMutex);
+				if (disk->scanState() == IDisk::ScanState::kThreadFinished) { break; }
+			}
+			ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "scan did not finish";
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		hddCheckDisks();
+		ASSERT_FALSE(disk->scanThread().joinable());
+	}
+
+	struct CopyFiles {
+		std::string meta;
+		std::string data;
+	};
+
+	/// The names a copy of kChunkId at version has on disk.
+	static CopyFiles filesOf(IDisk *disk, uint32_t version) {
+		const std::unique_ptr<IChunk> copy(
+		    disk->instantiateNewConcreteChunk(kChunkId, ChunkPartType()));
+		copy->setVersion(version);
+		return {copy->fullMetaFilename(), copy->fullDataFilename()};
+	}
+
+	/// Writes an empty copy: a metadata file and, if withData, a data file.
+	static CopyFiles writeCopy(IDisk *disk, uint32_t version, bool withData = true) {
+		auto files = filesOf(disk, version);
+		std::filesystem::create_directories(std::filesystem::path(files.meta).parent_path());
+		std::ofstream(files.meta).flush();
+		if (withData) {
+			std::filesystem::create_directories(std::filesystem::path(files.data).parent_path());
+			std::ofstream(files.data).flush();
+		}
+		return files;
+	}
+
+	/// The copy in use, as {owner, version}, or {nullptr, 0} if none.
+	static std::pair<IDisk *, uint32_t> copyInUse() {
+		std::lock_guard chunksMapLockGuard(gChunksMapMutex);
+		auto it = gChunksMap.find(makeChunkKey(kChunkId, ChunkPartType()));
+		if (it == gChunksMap.end()) { return {nullptr, 0}; }
+		return {it->second->owner(), it->second->version()};
+	}
+
+	static size_t listedParts(IDisk *disk) {
+		std::lock_guard testsLockGuard(gTestsMutex);
+		return disk->chunks().size();
+	}
+};
+
+TEST_F(RegistrationDiskScanCopyTests, KeepsAnIntactOlderCopyWhenTheNewerHasNoDataFile) {
+	IDisk *older = addDisk("older");
+	const auto olderFiles = writeCopy(older, 1);
+	scan(older);
+	ASSERT_EQ(std::make_pair(older, 1U), copyInUse());
+
+	IDisk *newer = addDisk("newer");
+	const auto newerFiles = writeCopy(newer, 2, false);
+	scan(newer);
+
+	EXPECT_EQ(std::make_pair(older, 1U), copyInUse());
+	EXPECT_TRUE(std::filesystem::exists(olderFiles.meta));
+	EXPECT_TRUE(std::filesystem::exists(olderFiles.data));
+	EXPECT_TRUE(std::filesystem::exists(newerFiles.meta));
+	EXPECT_EQ(1U, listedParts(older));
+	EXPECT_EQ(0U, listedParts(newer));
+}
+
+TEST_F(RegistrationDiskScanCopyTests, DeletesBothFilesOfACopyNoNewerThanTheOneInUse) {
+	IDisk *newer = addDisk("newer");
+	writeCopy(newer, 2);
+	scan(newer);
+
+	IDisk *older = addDisk("older");
+	const auto olderFiles = writeCopy(older, 1);
+	scan(older);
+
+	EXPECT_EQ(std::make_pair(newer, 2U), copyInUse());
+	EXPECT_FALSE(std::filesystem::exists(olderFiles.meta));
+	EXPECT_FALSE(std::filesystem::exists(olderFiles.data));
+	EXPECT_EQ(1U, listedParts(newer));
+	EXPECT_EQ(0U, listedParts(older));
 }
 
 class RegistrationSweepTrackingTests : public RegistrationSweepTests {
