@@ -552,6 +552,29 @@ TEST(DiskTests, ReloadTakesOnlyTheMissingLock) {
 	EXPECT_FALSE(isLockFree(data + ".lock"));
 }
 
+TEST(DiskTests, ReloadAppliesTheReserveToDisksAlreadyInUse) {
+	TemporaryDirectory dir("/tmp", "disk-reload-reserve");
+	const std::string line = dir.name() + "/";
+	const ReloadCleanup cleanup;
+	configureDiskList(dir.name(), line);
+	struct LeaveFreeGuard {
+		uint64_t saved = disk::gLeaveFree;
+		~LeaveFreeGuard() { disk::gLeaveFree = saved; }
+	} const leaveFreeGuard;
+
+	disk::gLeaveFree = 1ULL << 30;
+	IDisk &disk = startDisk(line);
+	ASSERT_EQ(disk.leaveFreeSpace(), 1ULL << 30);
+	disk.setNeedRefresh(false);
+
+	// What a reload does on reading another HDD_LEAVE_SPACE_DEFAULT.
+	disk::gLeaveFree = 4ULL << 30;
+	DefaultDiskManager manager;
+	manager.reloadDisksFromCfg();
+	EXPECT_EQ(disk.leaveFreeSpace(), 4ULL << 30);
+	EXPECT_TRUE(disk.needRefresh());
+}
+
 TEST(DiskTests, ReloadRefusesADiskListThatFailsToRead) {
 	TemporaryDirectory dir("/tmp", "disk-reload-read-error");
 	const std::string line = dir.name() + "/";

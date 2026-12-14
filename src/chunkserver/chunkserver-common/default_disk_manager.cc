@@ -162,6 +162,13 @@ int DefaultDiskManager::parseCfgLine(std::string hddCfgLine) {
 				}
 			}
 
+			// HDD_LEAVE_SPACE_DEFAULT is every disk's reserve, not only the
+			// reserve of disks added after the reload that changed it.
+			if (disk->leaveFreeSpace() != disk::gLeaveFree) {
+				disk->setLeaveFreeSpace(disk::gLeaveFree);
+				disk->setNeedRefresh(true);
+			}
+
 			disk->setWasRemovedFromConfig(false);
 			disk->setIsReadOnly(currentDisk->isReadOnly());
 			disk->setIsMarkedForRemoval(currentDisk->isMarkedForRemoval());
