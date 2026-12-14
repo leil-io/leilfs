@@ -36,6 +36,10 @@ void DiskChunks::insert(IChunk* newChunk) {
 }
 
 void DiskChunks::remove(IChunk *removedChunk) {
+	// A chunk dropped before it was inserted, as a scan drops one it cannot
+	// use, is in no list.
+	if (removedChunk->indexInDisk() == kInvalidIndex) { return; }
+
 	// First, we have to make sure that the removed chunk is in the untested
 	// section.
 	if (removedChunk->indexInDisk() < firstUntestedChunk_) {

@@ -58,6 +58,7 @@
 #ifdef SAUNAFS_HAVE_THREAD_LOCAL
 #include <array>
 #endif // SAUNAFS_HAVE_THREAD_LOCAL
+#include <filesystem>
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -2799,6 +2800,22 @@ static inline void hddAddChunkFromDiskScan(IDisk *disk,
 	}
 
 	bool isNewChunk = chunk->metaFilename().empty();
+
+	// A part is opened under the name it would be written under now, so a file
+	// under any other name, such as the retired "ec_" form of an erasure-coded
+	// part, cannot be used: leave it where it is.
+	if (std::filesystem::path(fullname).filename() !=
+	    chunk->generateMetadataFilenameForVersion(version)) {
+		safs::log_warn("hddAddChunkFromDiskScan: skipping {}, which is not named as a part of "
+		               "its type is named now",
+		               fullname);
+		if (isNewChunk) {
+			hddDeleteChunkFromRegistry(chunk);
+		} else {
+			hddChunkRelease(chunk);
+		}
+		return;
+	}
 
 	if (!isNewChunk) {
 		// already have this chunk
