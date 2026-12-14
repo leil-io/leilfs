@@ -361,6 +361,24 @@ TEST_F(RegistrationDiskScanCopyTests, KeepsAnIntactOlderCopyWhenTheNewerHasNoDat
 	EXPECT_EQ(0U, listedParts(newer));
 }
 
+TEST_F(RegistrationDiskScanCopyTests, ReplacesACopyOnAnotherDiskInItsOwnDisksListOnly) {
+	IDisk *older = addDisk("older");
+	const auto olderFiles = writeCopy(older, 1);
+	scan(older);
+	ASSERT_EQ(1U, listedParts(older));
+
+	IDisk *newer = addDisk("newer");
+	writeCopy(newer, 2);
+	scan(newer);
+
+	// The older copy leaves its own disk's list, and only that list.
+	EXPECT_EQ(std::make_pair(newer, 2U), copyInUse());
+	EXPECT_EQ(0U, listedParts(older));
+	EXPECT_EQ(1U, listedParts(newer));
+	EXPECT_FALSE(std::filesystem::exists(olderFiles.meta));
+	EXPECT_FALSE(std::filesystem::exists(olderFiles.data));
+}
+
 TEST_F(RegistrationDiskScanCopyTests, DeletesBothFilesOfACopyNoNewerThanTheOneInUse) {
 	IDisk *newer = addDisk("newer");
 	writeCopy(newer, 2);
