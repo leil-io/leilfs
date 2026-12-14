@@ -2859,7 +2859,8 @@ static inline void hddAddChunkFromDiskScan(IDisk *disk,
 			return;
 		}
 
-		if (!disk->isReadOnly()) {
+		// The copy in use is on its own disk, not necessarily the scanned one.
+		if (!chunk->owner()->isReadOnly()) {
 			chunk->owner()->unlinkChunk(chunk);
 		}
 	}
