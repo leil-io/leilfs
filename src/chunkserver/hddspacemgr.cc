@@ -2830,6 +2830,13 @@ static inline void hddAddChunkFromDiskScan(IDisk *disk,
 	if (!isNewChunk) {
 		// already have this chunk
 		if (version <= chunk->version()) {
+			if (fullname == chunk->fullMetaFilename()) {
+				// The part's own current file: a version change renamed the
+				// part while the scan was listing this folder, and the listing
+				// returned the new name. Removing it would lose the part.
+				hddChunkRelease(chunk);
+				return;
+			}
 			// current chunk is older
 			if (findStatus != SAUNAFS_STATUS_OK) {
 				// The copy in use may be damaged, so keep this one.

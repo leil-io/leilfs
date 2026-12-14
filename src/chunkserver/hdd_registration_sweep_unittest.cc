@@ -305,6 +305,18 @@ protected:
 		ASSERT_FALSE(disk->scanThread().joinable());
 	}
 
+	/// Scans a disk again, as after a reload that takes it back; the parts
+	/// the last scan found stay registered.
+	void rescan(IDisk *disk) {
+		{
+			std::lock_guard disksLock(gDisksMutex);
+			ASSERT_EQ(IDisk::ScanState::kWorking, disk->scanState());
+			disk->setScanState(IDisk::ScanState::kNeeded);
+			hddScanScheduled(disk);
+		}
+		scan(disk);
+	}
+
 	struct CopyFiles {
 		std::string meta;
 		std::string data;
@@ -437,6 +449,45 @@ TEST_F(RegistrationDiskScanCopyTests, DeletesBothFilesOfACopyNoNewerThanTheOneIn
 	EXPECT_FALSE(std::filesystem::exists(olderFiles.data));
 	EXPECT_EQ(1U, listedParts(newer));
 	EXPECT_EQ(0U, listedParts(older));
+}
+
+TEST_F(RegistrationDiskScanCopyTests, DeletesACopyOfTheSameVersionOnAnotherDisk) {
+	IDisk *first = addDisk("first");
+	const auto firstFiles = writeCopy(first, 2);
+	scan(first);
+
+	IDisk *second = addDisk("second");
+	const auto secondFiles = writeCopy(second, 2);
+	scan(second);
+
+	// Only the path tells the duplicate from the copy in use.
+	EXPECT_EQ(std::make_pair(first, 2U), copyInUse());
+	EXPECT_TRUE(std::filesystem::exists(firstFiles.meta));
+	EXPECT_TRUE(std::filesystem::exists(firstFiles.data));
+	EXPECT_FALSE(std::filesystem::exists(secondFiles.meta));
+	EXPECT_FALSE(std::filesystem::exists(secondFiles.data));
+	EXPECT_EQ(1U, listedParts(first));
+	EXPECT_EQ(0U, listedParts(second));
+}
+
+// A version change renames a part's files while the scan may still be listing
+// their folder, and the listing can then return the new name of a part that is
+// already registered. A second scan of the disk meets the same state.
+TEST_F(RegistrationDiskScanCopyTests, KeepsTheCurrentFilesOfTheCopyInUse) {
+	IDisk *disk = addDisk("disk");
+	const auto currentFiles = writeCopy(disk, 2);
+	scan(disk);
+	ASSERT_EQ(std::make_pair(disk, 2U), copyInUse());
+
+	const auto olderFiles = writeCopy(disk, 1);
+	rescan(disk);
+
+	EXPECT_EQ(std::make_pair(disk, 2U), copyInUse());
+	EXPECT_TRUE(std::filesystem::exists(currentFiles.meta));
+	EXPECT_TRUE(std::filesystem::exists(currentFiles.data));
+	EXPECT_FALSE(std::filesystem::exists(olderFiles.meta));
+	EXPECT_FALSE(std::filesystem::exists(olderFiles.data));
+	EXPECT_EQ(1U, listedParts(disk));
 }
 
 TEST_F(RegistrationDiskScanCopyTests, KeepsAReplacedCopyOnAReadOnlyDisk) {
