@@ -258,6 +258,15 @@ Replies that contain temporarily busy parts also leave discovery inconclusive:
 required mutations receive a retryable error and can try again once those parts
 are available. Reads still use the locations available when the query resolves.
 +
+Chunkservers older than 5.13 cannot answer these queries. While their inventories
+are incomplete, version-changing writes and truncates, including client-assisted
+EC zeroing, may proceed when the parts being updated fulfil the full goal,
+including labels and separate servers/IP addresses as required. Registering
+chunkservers that support queries must still answer successfully. Extra copies
+reported at an older version follow normal stale-copy cleanup. Mutations below
+the full goal can wait until the legacy inventories finish; a large or stalled
+registration can exhaust client retries.
++
 Background repair queries registering chunkservers in the same way before it
 copies a missing part. When the answers confirm that the part exists, repair
 does not copy it, and a registering chunkserver receives a copy only after it

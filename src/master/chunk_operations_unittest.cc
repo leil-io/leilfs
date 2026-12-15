@@ -34,6 +34,7 @@
 #include "common/slice_traits.h"
 #include "config/cfg.h"
 #include "errors/leil_error_codes.h"
+#include "master/chunk_metadata.h"
 #include "master/chunk_operations_in_memory.h"
 #include "master/chunks.h"
 #include "master/chunkserver_db.h"
@@ -135,6 +136,29 @@ protected:
 		ASSERT_EQ(chunk_replace_part_locations(17, 3, 0, 0, parts, 255, {{1, 1}}, needsBump),
 		          SAUNAFS_STATUS_OK);
 	}
+};
+
+class ChunkMutationFullGoalTest : public ChunkMutationPlanTest {
+protected:
+	void SetUp() override {
+		ChunkMutationPlanTest::SetUp();
+		previousAvoidSameIp = gAvoidSameIpChunkservers;
+		setGoal("1 replicated: _ _");
+	}
+	void TearDown() override {
+		gAvoidSameIpChunkservers = previousAvoidSameIp;
+		ChunkMutationPlanTest::TearDown();
+	}
+	void setGoal(const std::string &definition) {
+		gFSOperations = std::make_unique<CacheTestFilesystemOperations>(
+		    goal_config::parseLine(definition).second);
+		chunk_invalidate_goal_cache();
+	}
+	static ChunkPartType ec(unsigned index) {
+		return ChunkPartType(slice_traits::ec::getSliceType(2, 1), index);
+	}
+	ChunkMutationPlan plan() { return chunk_plan_modify(17, 0, 1, false, 0); }
+	bool previousAvoidSameIp = false;
 };
 
 class ChunkserverSideLockPlanTest : public ChunkMutationPlanTest {
@@ -822,6 +846,100 @@ TEST_F(ChunkMutationPlanTest, DiscoveryFromAnUnreadablePlanAuthorizesTheReplanne
 	discovery.complete = true;
 	EXPECT_EQ(operations.multiModify(context, 17, &lockId, 1, false, &operation, &target, 0),
 	          SAUNAFS_STATUS_OK);
+}
+
+TEST_F(ChunkMutationFullGoalTest, CountsOnlyTheDestinationsOfTheVersionMove) {
+	install({{&servers[0], {}}, {&servers[1], {}}}, true);
+	const auto complete = plan();
+	ASSERT_EQ(complete.status, SAUNAFS_STATUS_OK);
+	EXPECT_TRUE(chunk_mutation_has_full_goal(complete));
+
+	auto subset = complete;
+	subset.parts.pop_back();
+	EXPECT_FALSE(chunk_mutation_has_full_goal(subset));
+	// Repeating a destination must not turn a single replica into goal 2.
+	subset.parts.push_back(subset.parts.front());
+	EXPECT_FALSE(chunk_mutation_has_full_goal(subset));
+}
+
+TEST_F(ChunkMutationFullGoalTest, RequiresAllECFragmentsRatherThanJustThreeParts) {
+	setGoal("1 ec21: $ec(2,1)");
+	install({{&servers[0], ec(0)}, {&servers[1], ec(1)}, {&servers[2], ec(2)}}, true);
+	EXPECT_TRUE(chunk_mutation_has_full_goal(plan()));
+
+	install({{&servers[0], ec(0)}, {&servers[1], ec(0)}, {&servers[2], ec(1)}}, true);
+	EXPECT_FALSE(chunk_mutation_has_full_goal(plan()));
+	// A replicated copy cannot fill a missing fragment of the requested EC goal.
+	install({{&servers[0], ec(0)}, {&servers[1], ec(1)}, {&servers[2], {}}}, true);
+	EXPECT_FALSE(chunk_mutation_has_full_goal(plan()));
+}
+
+TEST_F(ChunkMutationFullGoalTest, RejectsFragmentsSharingAChunkserver) {
+	setGoal("1 ec21: $ec(2,1)");
+	install({{&servers[0], ec(0)}, {&servers[0], ec(1)}, {&servers[1], ec(2)}}, true);
+	EXPECT_FALSE(chunk_mutation_has_full_goal(plan()));
+}
+
+TEST_F(ChunkMutationFullGoalTest, RespectsConfiguredIPSeparation) {
+	matocsserv_test_connection_free(connections[1]);
+	connections[1] = matocsserv_test_connection(&servers[1], 0x7f000001, 9423,
+	                                            kFirstVersionWithChunkserverSideChunkLock);
+	install({{&servers[0], {}}, {&servers[1], {}}}, true);
+	const auto mutation = plan();
+	gAvoidSameIpChunkservers = false;
+	EXPECT_TRUE(chunk_mutation_has_full_goal(mutation));
+	gAvoidSameIpChunkservers = true;
+	EXPECT_FALSE(chunk_mutation_has_full_goal(mutation));
+}
+
+TEST_F(ChunkMutationFullGoalTest, RequiresTheRequestedLabels) {
+	setGoal("1 labelled: A B");
+	servers[0].label = MediaLabel("A");
+	servers[1].label = MediaLabel("A");
+	install({{&servers[0], {}}, {&servers[1], {}}}, true);
+	const auto mutation = plan();
+	EXPECT_FALSE(chunk_mutation_has_full_goal(mutation));
+	servers[1].label = MediaLabel("B");
+	EXPECT_TRUE(chunk_mutation_has_full_goal(mutation));
+}
+
+TEST_F(ChunkMutationFullGoalTest, RejectsStaleDisconnectedAndReplacedDestinations) {
+	install({{&servers[0], {}}, {&servers[1], {}}}, true);
+	const auto mutation = plan();
+	ASSERT_TRUE(chunk_mutation_has_full_goal(mutation));
+	ASSERT_EQ(chunk_set_version(17, 4), SAUNAFS_STATUS_OK);
+	EXPECT_FALSE(chunk_mutation_has_full_goal(mutation));
+	install({{&servers[0], {}}, {&servers[1], {}}}, true);
+
+	auto *connection = std::exchange(servers[1].eptr, nullptr);
+	EXPECT_FALSE(chunk_mutation_has_full_goal(mutation));
+	servers[1].eptr = connection;
+	++servers[1].connectionGeneration;
+	connect(1);
+	EXPECT_FALSE(chunk_mutation_has_full_goal(mutation));
+}
+
+TEST_F(ChunkMutationFullGoalTest, ChecksECZeroingBeforeSelectingItsWriteDestinations) {
+	setGoal("1 ec21: $ec(2,1)");
+	install({{&servers[0], ec(0)}, {&servers[1], ec(1)}, {&servers[2], ec(2)}});
+	const auto truncate = chunk_plan_truncate(17, 0, 1000, 1, true, false);
+	ASSERT_EQ(truncate.status, SAUNAFS_ERROR_NOTPOSSIBLE);
+	ASSERT_TRUE(truncate.parts.empty());
+	EXPECT_TRUE(chunk_mutation_has_full_goal(truncate));
+	chunk_lost(connections[0], 17, ec(0));
+	EXPECT_FALSE(chunk_mutation_has_full_goal(truncate));
+}
+
+TEST_F(ChunkMutationFullGoalTest, BusyPartsDoNotAuthorizeECZeroing) {
+	setGoal("1 ec21: $ec(2,1)");
+	install({{&servers[0], ec(0)}, {&servers[1], ec(1)}, {&servers[2], ec(2)}}, true);
+	uint8_t operation = 0;
+	ASSERT_TRUE(chunk_apply_mutation_plan(plan(), operation));
+	ChunkMutationPlan truncate;
+	truncate.chunkId = 17;
+	truncate.chunkVersion = 4;
+	truncate.status = SAUNAFS_ERROR_NOTPOSSIBLE;
+	EXPECT_FALSE(chunk_mutation_has_full_goal(truncate));
 }
 
 namespace {

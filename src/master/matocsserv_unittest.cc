@@ -707,7 +707,143 @@ protected:
 	const std::string configPath = ::testing::TempDir() + "repair_discovery_test.cfg";
 };
 
+class LegacyMutationDiscoveryTest : public RepairDiscoveryTest {
+protected:
+	void SetUp() override {
+		RepairDiscoveryTest::SetUp();
+		secondHolder = peer(true);
+		legacy = connect(saunafsVersion(5, 12, 0), true);
+		ASSERT_EQ(chunk_replace_part_locations(
+		              kChunkId, kVersion, 0, 0,
+		              {{matocsserv_get_csdb(holder), {}}, {matocsserv_get_csdb(secondHolder), {}}},
+		              255, {{1, 1}}, true),
+		          SAUNAFS_STATUS_OK);
+	}
+	static ChunkMutationPlan mutationPlan() { return chunk_plan_modify(kChunkId, 0, 1, false, 0); }
+	matocsserventry *secondHolder = nullptr;
+	matocsserventry *legacy = nullptr;
+};
+
+class CountingTwoCopiesFilesystemOperations : public TwoCopiesFilesystemOperations {
+public:
+	const Goal &getGoalDefinition(uint8_t goal) const override {
+		++goalLookups;
+		return TwoCopiesFilesystemOperations::getGoalDefinition(goal);
+	}
+	mutable unsigned goalLookups = 0;
+};
+
 }  // namespace
+
+TEST_F(LegacyMutationDiscoveryTest, CompleteInventoriesSkipFullGoalEvaluation) {
+	space(legacy);
+	ASSERT_FALSE(matocsserv_has_incomplete_chunk_registration());
+	const auto plan = mutationPlan();
+	auto filesystem = std::make_unique<CountingTwoCopiesFilesystemOperations>();
+	auto *counter = filesystem.get();
+	gFSOperations = std::move(filesystem);
+	chunk_invalidate_goal_cache();
+	ChunkMutationDiscovery discovery;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+	EXPECT_EQ(counter->goalLookups, 0U);
+
+	// Positive control: the same uncached goal is evaluated once legacy recovery resumes.
+	connect(saunafsVersion(5, 12, 0), true);
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+	EXPECT_GT(counter->goalLookups, 0U);
+}
+
+TEST_F(LegacyMutationDiscoveryTest, ModernOnlyRegistrationSkipsFullGoalEvaluation) {
+	space(legacy);
+	peer(false);
+	const auto plan = mutationPlan();
+	auto filesystem = std::make_unique<CountingTwoCopiesFilesystemOperations>();
+	auto *counter = filesystem.get();
+	gFSOperations = std::move(filesystem);
+	chunk_invalidate_goal_cache();
+	ChunkMutationDiscovery discovery;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	EXPECT_EQ(counter->goalLookups, 0U);
+}
+
+TEST_F(LegacyMutationDiscoveryTest, FullGoalAllowsWritesAndTruncates) {
+	for (const auto &plan :
+	     {mutationPlan(), chunk_plan_truncate(kChunkId, 0, 1000, 1, false, false)}) {
+		ASSERT_EQ(plan.status, SAUNAFS_STATUS_OK);
+		ChunkMutationDiscovery discovery;
+		EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+		EXPECT_EQ(discovery.chunkId, 0U);
+	}
+}
+
+TEST_F(LegacyMutationDiscoveryTest, UnderGoalStillRefusesEvenWithQueryableConfirmation) {
+	chunk_lost(secondHolder, kChunkId, {});
+	const auto plan = mutationPlan();
+	ASSERT_EQ(plan.status, SAUNAFS_STATUS_OK);
+	ChunkMutationDiscovery discovery{kChunkId, kVersion,
+	                                 matocsserv_get_chunk_query_connection_generation(), true};
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	EXPECT_FALSE(discovery.complete);
+	space(legacy);
+	ChunkMutationDiscovery retry;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, retry), SAUNAFS_STATUS_OK);
+}
+
+TEST_F(LegacyMutationDiscoveryTest, MixedPeersStillRequireQueryableConfirmation) {
+	peer(false);
+	const auto plan = mutationPlan();
+	ChunkMutationDiscovery discovery;
+	ASSERT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	// An unready/busy reply or a timeout leaves this attempt unconfirmed.
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	discovery.complete = true;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+	EXPECT_TRUE(matocsserv_has_incomplete_chunk_registration());
+
+	// A newly joined peer invalidates that evidence even though the full goal remains.
+	peer(false);
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+}
+
+TEST_F(LegacyMutationDiscoveryTest, DisconnectDoesNotTurnAnUnansweredAttemptIntoPermission) {
+	peer(false);
+	const auto plan = mutationPlan();
+	ChunkMutationDiscovery discovery;
+	ASSERT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	retirePeer(connections.size() - 1);
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	ChunkMutationDiscovery retry;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, retry), SAUNAFS_STATUS_OK);
+}
+
+TEST_F(LegacyMutationDiscoveryTest, LateOldCopyIsInvalidAndScheduledForDeletion) {
+	const auto plan = mutationPlan();
+	ChunkMutationDiscovery discovery;
+	ASSERT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+	uint8_t operation = 0;
+	ASSERT_TRUE(chunk_apply_mutation_plan(plan, operation));
+	for (auto *server : {holder, secondHolder}) {
+		chunk_got_setversion_status(server, kChunkId, {}, SAUNAFS_STATUS_OK);
+	}
+
+	// This extra legacy replica was not one of the goal's two write destinations.
+	chunk_server_has_chunk(legacy, kChunkId, kVersion, {});
+	ChunkPartState stale;
+	ASSERT_TRUE(chunk_get_part_state(legacy, kChunkId, {}, stale));
+	EXPECT_EQ(stale.chunkVersion, kVersion + 1);
+	EXPECT_EQ(stale.partVersion, kVersion);
+	EXPECT_FALSE(stale.valid);
+	for (auto *server : {holder, secondHolder}) {
+		ChunkPartState current;
+		ASSERT_TRUE(chunk_get_part_state(server, kChunkId, {}, current));
+		EXPECT_TRUE(current.valid);
+		EXPECT_EQ(current.partVersion, kVersion + 1);
+	}
+	chunk_test_plan_jobs(kChunkId, kServerCount);
+	EXPECT_EQ(packetsOfType(legacy, SAU_MATOCS_DELETE_CHUNK).size(), 1U);
+	chunk_got_delete_status(legacy, kChunkId, {}, SAUNAFS_STATUS_OK);
+	EXPECT_FALSE(chunk_get_part_state(legacy, kChunkId, {}, stale));
+}
 
 TEST_F(RepairDiscoveryTest, UnreportedCopyCancelsTheRepair) {
 	auto *registering = peer(false);

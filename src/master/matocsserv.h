@@ -86,6 +86,8 @@ struct ChunkMutationDiscovery {
 
 /// Checks discovery during inventory recovery; steady state uses maintained counters.
 /// Identity backends are exempt, and client-assisted truncates are checked before zeroing.
+/// Legacy inventories may be bypassed when known destinations fulfill the full goal;
+/// queryable inventories still require discovery confirmation.
 /// @param plan The proposed write or truncate, including failed plans.
 /// @param[in,out] discovery Request confirmation, reset if a new query is required.
 /// @return SAUNAFS_STATUS_OK if discovery is unnecessary or confirmed;

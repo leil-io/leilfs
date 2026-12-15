@@ -255,6 +255,12 @@ struct ChunkMutationPlan {
 	std::vector<Part> parts;
 };
 
+/// Whether current mutation destinations satisfy the chunk's full effective goal,
+/// including labels and independent placement. Also checks initial EC truncate admission.
+/// @param plan Proposed version change or client-assisted truncate, before any mutation.
+/// @return True only if usable destinations fulfill the goal; co-located layouts are refused.
+bool chunk_mutation_has_full_goal(const ChunkMutationPlan &plan);
+
 /// Decides a write start on @p ochunkid (0 creates a chunk) as chunk_multi_modify would.
 ChunkMutationPlan chunk_plan_modify(uint64_t ochunkid, uint32_t lockid, uint8_t goal,
                                     bool quota_exceeded, uint32_t min_server_version);

@@ -80,8 +80,8 @@ ec_truncate_start_peer() {
 	ec_truncate_pids+=("$!")
 	assert_eventually 'test -f "$TEMP_DIR/peer-ready"'
 
-	# The incomplete peer owns none of these parts; degraded availability is not involved.
-	assert_equals 3 "$(count_registered_parts "$target_file")"
+	# Connecting the empty peer must leave the requested real layout unchanged.
+	assert_equals "${2:-3}" "$(count_registered_parts "$target_file")"
 }
 
 ec_truncate_start_operation() {

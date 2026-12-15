@@ -21,8 +21,20 @@ if [[ "$EC_TRUNCATE_FAILURE_MODE" == disabled ]]; then
 fi
 
 ec_truncate_setup
+expected_parts=3
+if [[ "${EC_TRUNCATE_FAILURE_MODE}" == legacy ]]; then
+	# A full goal now permits legacy admission. Keep parity available but remove
+	# one data fragment, so this case still checks refusal before client-side zeroing.
+	target_chunk=$(saunafs fileinfo "${target_file}" | awk '/chunk 0:/ { print $3; exit }')
+	assert_success test -n "${target_chunk}"
+	data_server=$(find_first_chunkserver_with_chunks_matching \
+		"chunk_ec2_1_of_2_1_${target_chunk}.*")
+	saunafs_chunkserver_daemon "${data_server}" stop
+	assert_eventually_equals 'echo 2' "count_registered_parts '${target_file}'"
+	expected_parts=2
+fi
 ec_truncate_trace_mount 0 "$TEMP_DIR/client"
-ec_truncate_start_peer "$EC_TRUNCATE_FAILURE_MODE"
+ec_truncate_start_peer "${EC_TRUNCATE_FAILURE_MODE}" "${expected_parts}"
 ec_truncate_start_operation
 
 # Keep confirmation unavailable until the client's bounded attempt returns.

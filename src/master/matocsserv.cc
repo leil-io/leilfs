@@ -1720,10 +1720,15 @@ uint8_t matocsserv_check_mutation_discovery(const ChunkMutationPlan &plan,
 		return SAUNAFS_STATUS_OK;
 	}
 
-	// A legacy peer cannot confirm its unreported copies yet.
-	if (gUnqueryableChunkInventories != 0) { discovery.complete = false; }
+	// A legacy peer cannot confirm its unreported copies. A complete goal on
+	// known destinations makes any such copy extra; queryable peers still must answer.
+	const bool fullGoal = gUnqueryableChunkInventories != 0 && chunk_mutation_has_full_goal(plan);
+	if (gUnqueryableChunkInventories != 0 && !fullGoal) { discovery.complete = false; }
+	const bool inventoryIncomplete =
+	    gIncompleteChunkInventories > (fullGoal ? gUnqueryableChunkInventories : 0);
 
-	return discovery.requiresQuery(plan, true, gChunkQueryConnectionGeneration)
+	return discovery.requiresQuery(plan, inventoryIncomplete || unanswered,
+	                               gChunkQueryConnectionGeneration)
 	           ? SAUNAFS_ERROR_NOCHUNKSERVERS
 			   : SAUNAFS_STATUS_OK;
 }

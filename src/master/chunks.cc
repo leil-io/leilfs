@@ -1483,6 +1483,43 @@ static ChunkPart *chunk_planned_live_part(Chunk *chunk, const ChunkMutationPlan:
 	return part == chunk->parts.end() ? nullptr : &*part;
 }
 
+bool chunk_mutation_has_full_goal(const ChunkMutationPlan &plan) {
+	const bool clientAssistedTruncate = plan.status == SAUNAFS_ERROR_NOTPOSSIBLE;
+	const bool versionMove = plan.status == SAUNAFS_STATUS_OK &&
+	                         plan.targetChunkId == plan.chunkId &&
+	                         plan.targetVersion > plan.chunkVersion;
+	if ((!versionMove && !clientAssistedTruncate) || plan.chunkId == 0 ||
+	    gChunksMetadata == nullptr) {
+		return false;
+	}
+	Chunk *chunk = chunk_find(plan.chunkId);
+	if (chunk == nullptr || chunk->version != plan.chunkVersion) { return false; }
+
+	const Goal goal = chunk->getGoal();
+	if (goal.size() == 0) { return false; }
+	ChunkCopiesCalculator calculator(goal);
+	flat_set<uint16_t, small_vector<uint16_t, 64>> servers;
+	flat_set<uint32_t, small_vector<uint32_t, 64>> addresses;
+	// An initial parity truncate returns before selecting destinations. Its write
+	// start will address the current valid parts; committed plans use only their own.
+	const auto parts = clientAssistedTruncate ? chunk_valid_parts(chunk) : plan.parts;
+	for (const auto &planned : parts) {
+		const auto *part = chunk_planned_live_part(chunk, planned);
+		if (part == nullptr || part->version != plan.chunkVersion || part->is_busy()) { continue; }
+		auto *server = chunk_planned_part_server(planned);
+		if (matocsserv_is_killed(server)) { continue; }
+		// Conservatively defer co-located layouts, even if extra parts could supply
+		// another placement. A part count alone cannot establish independent redundancy.
+		if (!servers.insert(planned.csid).second ||
+		    (gAvoidSameIpChunkservers && !addresses.insert(planned.ip).second)) {
+			return false;
+		}
+		calculator.addPart(part->type, csdb_find(part->csid)->label);
+	}
+	chunk_optimize_copies(calculator);
+	return calculator.countPartsToRecover() == 0;
+}
+
 /// Copies omitted from a deferred version move keep their old version, so they must no longer
 /// count as valid write destinations or enter a later emergency bump.
 static void chunk_invalidate_stale_parts(Chunk *chunk) {
