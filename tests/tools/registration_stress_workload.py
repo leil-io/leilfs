@@ -18,7 +18,7 @@ import struct
 import subprocess
 import time
 
-from registration_reordering_proxy import receive_packet
+from registration_proxy import receive_packet
 
 
 # Keep each file within one chunk; later writes replace only its first block.

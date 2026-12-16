@@ -9,32 +9,15 @@ accepting reconnects as a plain forwarder.
 
 import argparse
 from pathlib import Path
-import select
-import socket
-import struct
 
-from registration_reordering_proxy import receive_packet, signal
-
-CHUNK_NEW = 1000 + 107
-TO_DELETE = 0x80000000
-
-
-def announced_versions(payload, chunk_id):
-    # version 0 entries: id:64 version:32 type:8; version 1: id:64 version:32 type:16
-    if len(payload) < 8:
-        return []
-    packet_version, count = struct.unpack("!II", payload[:8])
-    entry_size = 14 if packet_version == 1 else 13
-    versions = []
-    for index in range(count):
-        offset = 8 + index * entry_size
-        entry = payload[offset:offset + entry_size]
-        if len(entry) != entry_size:
-            break
-        entry_id, version = struct.unpack("!QI", entry[:12])
-        if entry_id == chunk_id:
-            versions.append(version)
-    return versions
+from registration_proxy import (
+    SAU_CSTOMA_CHUNK_NEW as CHUNK_NEW,
+    TO_DELETE,
+    chunk_reports,
+    connected_proxy,
+    proxy_listener,
+    signal,
+)
 
 
 def main():
@@ -50,50 +33,45 @@ def main():
     held_report = None
     delivered = False
     connection_count = 0
-    with socket.socket() as listener:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((args.host, args.listen_port))
-        listener.listen(4)
-        signal(args.ready_marker)
+    with proxy_listener(args.host, args.listen_port, args.ready_marker, backlog=4) as listener:
         while True:
             chunkserver, _ = listener.accept()
             connection_count += 1
             print(f"connection {connection_count} accepted", flush=True)
-            with chunkserver, socket.create_connection((args.host, args.master_port)) as master:
-                while True:
-                    if held_report is not None and not delivered and Path(args.release_marker).exists():
-                        master.sendall(held_report)
-                        delivered = True
-                        print("delivered held report", flush=True)
-                        signal(args.delivered_marker)
+            with connected_proxy(chunkserver, args.host, args.master_port) as proxy:
+                chunkserver, master = proxy.client, proxy.master
+                for source, packet in proxy.packets(timeout=0.1, ticks=True):
+                    if source is None:
+                        if held_report is not None and not delivered and Path(args.release_marker).exists():
+                            master.sendall(held_report)
+                            delivered = True
+                            print("delivered held report", flush=True)
+                            signal(args.delivered_marker)
 
-                    readable, _, _ = select.select((chunkserver, master), (), (), 0.1)
-                    closed = False
-                    for source in readable:
-                        packet = receive_packet(source)
-                        if packet is None:
-                            side = "master" if source is master else "chunkserver"
-                            print(f"connection {connection_count} closed by {side}", flush=True)
-                            if source is master:
-                                signal(args.master_closed_marker)
-                            closed = True
-                            break
-                        packet_type, payload, wire = packet
+                        continue
+
+                    if packet is None:
+                        side = "master" if source is master else "chunkserver"
+                        print(f"connection {connection_count} closed by {side}", flush=True)
                         if source is master:
-                            chunkserver.sendall(wire)
-                            continue
-                        if packet_type == CHUNK_NEW and held_report is None:
-                            versions = announced_versions(payload, args.target_chunk)
-                            print(f"CHUNK_NEW target versions: {[hex(v) for v in versions]}",
-                                  flush=True)
-                            if any(version & TO_DELETE for version in versions):
-                                held_report = wire
-                                print("held to-delete announcement", flush=True)
-                                signal(args.held_marker)
-                                continue
-                        master.sendall(wire)
-                    if closed:
+                            signal(args.master_closed_marker)
                         break
+                    packet_type, payload, wire = packet
+                    if source is master:
+                        proxy.forward(source, wire)
+                        continue
+                    if packet_type == CHUNK_NEW and held_report is None:
+                        _, records = chunk_reports(CHUNK_NEW, payload)
+                        versions = [version for chunk_id, version, _ in records
+                                    if chunk_id == args.target_chunk]
+                        print(f"CHUNK_NEW target versions: {[hex(v) for v in versions]}",
+                              flush=True)
+                        if any(version & TO_DELETE for version in versions):
+                            held_report = wire
+                            print("held to-delete announcement", flush=True)
+                            signal(args.held_marker)
+                            continue
+                    proxy.forward(source, wire)
 
 
 if __name__ == "__main__":

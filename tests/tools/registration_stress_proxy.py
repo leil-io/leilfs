@@ -14,48 +14,26 @@ Counters describe wire traffic, not internal master queue sizes/completions.
 import argparse
 import json
 from pathlib import Path
-import select
-import socket
 import struct
 import time
 
-from registration_reordering_proxy import receive_packet, signal
-
-
-# Only these packet types need inspection; unrelated traffic remains live.
-CHUNK_NEW = 1107
-REGISTER_END = 1184
-SET_VERSION = 1140
-SET_VERSION_AND_LOCK = 1142
-SET_VERSION_STATUS = 1141
-QUERY_RESPONSE = 1181
-TO_DELETE = 0x80000000
-
-
-def packet(kind, payload):
-    # Reframe filtered announcement batches without changing their record values.
-    return struct.pack("!II", kind, len(payload)) + payload
-
-
-def query_reply_parts(payload):
-    """Decode IDs and found parts, preserving both reply formats on the wire."""
-    if len(payload) < 24:
-        raise RuntimeError("short query reply")
-    protocol, _, count = struct.unpack("!IQI", payload[:16])
-    offset = 16 + count * 8
-    if protocol not in (0, 1) or offset + 4 > len(payload):
-        raise RuntimeError("invalid query reply header")
-    found_count = struct.unpack("!I", payload[offset:offset + 4])[0]
-    found_end = offset + 4 + found_count * 14
-    if found_end + 4 > len(payload):
-        raise RuntimeError("short found-parts vector")
-    busy_count = struct.unpack("!I", payload[found_end:found_end + 4])[0]
-    expected_size = found_end + 4 + busy_count * 10 + (1 if protocol == 1 else 0)
-    if len(payload) != expected_size:
-        raise RuntimeError("invalid query reply size")
-    queried = struct.unpack(f"!{count}Q", payload[16:offset])
-    found = list(struct.iter_unpack("!QIH", payload[offset + 4:found_end]))
-    return queried, found
+from registration_proxy import (
+    SAU_CSTOMA_CHUNK_NEW as CHUNK_NEW,
+    SAU_CSTOMA_REGISTER_CHUNKS_END as REGISTER_END,
+    SAU_MATOCS_SET_VERSION as SET_VERSION,
+    SAU_MATOCS_SET_VERSION_AND_LOCK as SET_VERSION_AND_LOCK,
+    SAU_CSTOMA_SET_VERSION as SET_VERSION_STATUS,
+    SAU_CSTOMA_QUERY_CHUNKS as QUERY_RESPONSE,
+    TO_DELETE,
+    accept_proxy,
+    chunk_reports,
+    build_packet,
+    proxy_listener,
+    query_reply,
+    signal,
+    version_command,
+    version_status,
+)
 
 
 def main():
@@ -121,132 +99,125 @@ def main():
 
         metrics["fresh_parts"] = len(fresh)
 
-    with socket.socket() as listener:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((args.host, args.listen_port))
-        listener.listen(1)
+    with proxy_listener(args.host, args.listen_port) as listener:
         save(True)
         signal(str(directory / "ready"))
 
-        chunkserver, _ = listener.accept()
-        with chunkserver, socket.create_connection((args.host, args.master_port)) as master:
-            while True:
-                # The disconnect action closes both sockets and leaves the master
-                # to discard this connection's pending refresh state.
-                if (directory / "disconnect").exists():
-                    metrics["disconnected"] = True
-                    save(True)
-                    return
+        with accept_proxy(listener, args.host, args.master_port) as proxy:
+            chunkserver, master = proxy.client, proxy.master
+            for source, received in proxy.packets(timeout=0.02, ticks=True):
+                if source is None:
+                    # The disconnect action closes both sockets and leaves the master
+                    # to discard this connection's pending refresh state.
+                    if (directory / "disconnect").exists():
+                        metrics["disconnected"] = True
+                        save(True)
+                        return
 
-                # Release saved replies in order; subsequent target replies pass through.
-                release = (directory / "release").exists()
-                if release and replies:
-                    for wire, found in replies:
-                        forward_reply(master, wire, found)
-                    replies.clear()
+                    # Release saved replies in order; subsequent target replies pass through.
+                    release = (directory / "release").exists()
+                    if release and replies:
+                        for wire, found in replies:
+                            forward_reply(master, wire, found)
+                        replies.clear()
 
-                save()
+                    save()
 
-                # Poll marker files too, including when both sockets are idle.
-                readable, _, _ = select.select((chunkserver, master), (), (), 0.02)
-                for source in readable:
-                    received = receive_packet(source)
-                    if received is None:
-                        raise RuntimeError("unexpected disconnect before benchmark action")
-                    kind, payload, wire = received
+                    continue
 
-                    if source is master:
-                        # Observe real version commands but never hold master-to-CS traffic.
-                        if kind in (SET_VERSION, SET_VERSION_AND_LOCK):
-                            protocol, chunk_id, part_type, old, new = struct.unpack(
-                                "!IQHII", payload
-                            )
-                            key = (chunk_id, part_type)
+                if received is None:
+                    raise RuntimeError("unexpected disconnect before benchmark action")
+                kind, payload, wire = received
 
-                            if key in reports:
-                                expected_protocol = 1 if kind == SET_VERSION else 0
-                                if protocol != expected_protocol or new != old + 1:
-                                    raise RuntimeError("expected a real version increment")
-
-                                if reports[key][1] & ~TO_DELETE != old or key in operations:
-                                    raise RuntimeError("held report does not match version operation")
-
-                                operations[key] = new
-
-                        chunkserver.sendall(wire)
-                        continue
-
-                    # The shell arms interception only after CS0 finishes registration.
-                    # Hold manifest targets; do not stall unrelated disk announcements.
-                    if kind == CHUNK_NEW and (directory / "arm").exists():
-                        protocol, count = struct.unpack("!II", payload[:8])
-                        if protocol != 1 or len(payload) != 8 + count * 14:
-                            raise RuntimeError("expected EC-format disk-state reports")
-
-                        passed = []
-                        for record in struct.iter_unpack("!QIH", payload[8:]):
-                            chunk_id, version, part_type = record
-                            key = (chunk_id, part_type)
-                            if chunk_id in targets and key not in released:
-                                if not version & TO_DELETE or key in reports:
-                                    raise RuntimeError("expected one real to-delete report per part")
-                                reports[key] = record
-                            else:
-                                passed.append(record)
-
-                        metrics["held_reports"] = len(reports)
-
-                        # A mixed batch needs new framing, but its forwarded records are unchanged.
-                        if passed:
-                            body = struct.pack("!II", 1, len(passed))
-                            body += b"".join(struct.pack("!QIH", *record) for record in passed)
-                            master.sendall(packet(kind, body))
-
-                        continue
-
-                    if kind == SET_VERSION_STATUS:
-                        protocol, chunk_id, part_type, status = struct.unpack("!IQHB", payload)
+                if source is master:
+                    # Observe real version commands but never hold master-to-CS traffic.
+                    if kind in (SET_VERSION, SET_VERSION_AND_LOCK):
+                        chunk_id, part_type, old, new = version_command(kind, payload)
                         key = (chunk_id, part_type)
 
-                        if key in operations and key not in released:
-                            if protocol != 1 or status != 0:
-                                raise RuntimeError("target version operation failed")
+                        if key in reports:
+                            if new != old + 1:
+                                raise RuntimeError("expected a real version increment")
 
-                            # Preserve TCP ordering: successful status precedes the old report.
-                            master.sendall(wire)
-                            report = struct.pack("!IIQIH", 1, 1, *reports[key])
-                            master.sendall(packet(CHUNK_NEW, report))
-                            released[key] = operations[key]
-                            metrics["released_reports"] = len(released)
+                            if reports[key][1] & ~TO_DELETE != old or key in operations:
+                                raise RuntimeError("held report does not match version operation")
 
-                            elapsed = (time.monotonic() - started) * 1000
-                            metrics.setdefault("first_release_ms", elapsed)
-                            metrics["last_release_ms"] = elapsed
-                            continue
+                            operations[key] = new
 
-                    # Preserve the full reply, including its unresolved busy parts.
-                    if kind == QUERY_RESPONSE:
-                        queried, found = query_reply_parts(payload)
+                    proxy.forward(source, wire)
+                    continue
 
-                        # Hold the whole reply when it mentions a target; other replies stay live.
-                        if any(chunk_id in targets for chunk_id in queried):
-                            if release:
-                                forward_reply(master, wire, found)
-                            else:
-                                replies.append((wire, found))
-                                metrics["held_replies"] += 1
+                # The shell arms interception only after CS0 finishes registration.
+                # Hold manifest targets; do not stall unrelated disk announcements.
+                if kind == CHUNK_NEW and (directory / "arm").exists():
+                    protocol, records = chunk_reports(kind, payload)
+                    if protocol != 1:
+                        raise RuntimeError("expected EC-format disk-state reports")
 
-                                held_ids.update(
-                                    chunk_id for chunk_id in queried if chunk_id in targets
-                                )
-                                metrics["held_query_ids"] = len(held_ids)
+                    passed = []
+                    for record in records:
+                        chunk_id, version, part_type = record
+                        key = (chunk_id, part_type)
+                        if chunk_id in targets and key not in released:
+                            if not version & TO_DELETE or key in reports:
+                                raise RuntimeError("expected one real to-delete report per part")
+                            reports[key] = record
+                        else:
+                            passed.append(record)
 
-                            continue
+                    metrics["held_reports"] = len(reports)
 
-                    # Ordinary inventory and other chunkserver traffic are forwarded unchanged.
-                    master.sendall(wire)
-                    if kind == REGISTER_END:
-                        signal(str(directory / "registered"))
+                    # A mixed batch needs new framing, but its forwarded records are unchanged.
+                    if passed:
+                        body = struct.pack("!II", 1, len(passed))
+                        body += b"".join(struct.pack("!QIH", *record) for record in passed)
+                        master.sendall(build_packet(kind, body))
+
+                    continue
+
+                if kind == SET_VERSION_STATUS:
+                    chunk_id, part_type, status = version_status(payload)
+                    key = (chunk_id, part_type)
+
+                    if key in operations and key not in released:
+                        if status != 0:
+                            raise RuntimeError("target version operation failed")
+
+                        # Preserve TCP ordering: successful status precedes the old report.
+                        proxy.forward(source, wire)
+                        report = struct.pack("!IIQIH", 1, 1, *reports[key])
+                        master.sendall(build_packet(CHUNK_NEW, report))
+                        released[key] = operations[key]
+                        metrics["released_reports"] = len(released)
+
+                        elapsed = (time.monotonic() - started) * 1000
+                        metrics.setdefault("first_release_ms", elapsed)
+                        metrics["last_release_ms"] = elapsed
+                        continue
+
+                # Preserve the full reply, including its unresolved busy parts.
+                if kind == QUERY_RESPONSE:
+                    reply = query_reply(payload)
+                    queried, found = reply.ids, reply.found
+
+                    # Hold the whole reply when it mentions a target; other replies stay live.
+                    if any(chunk_id in targets for chunk_id in queried):
+                        if release:
+                            forward_reply(master, wire, found)
+                        else:
+                            replies.append((wire, found))
+                            metrics["held_replies"] += 1
+
+                            held_ids.update(
+                                chunk_id for chunk_id in queried if chunk_id in targets
+                            )
+                            metrics["held_query_ids"] = len(held_ids)
+
+                        continue
+
+                proxy.forward(source, wire)
+                if kind == REGISTER_END:
+                    signal(str(directory / "registered"))
 
 
 if __name__ == "__main__":

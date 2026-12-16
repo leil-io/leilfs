@@ -31,7 +31,7 @@ wait_for_maintenance_passes() {
 import sys
 import time
 
-from registration_space_proxy import maintenance_loop_end
+from registration_proxy import maintenance_loop_end
 
 host, port, timeout = sys.argv[1:]
 previous = maintenance_loop_end(host, int(port))

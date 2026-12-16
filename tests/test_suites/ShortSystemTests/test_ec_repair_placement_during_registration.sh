@@ -180,7 +180,7 @@ PYTHONPATH="${SOURCE_DIR}/tests/tools" python3 - "$(get_ip_addr)" \
 import sys
 import time
 
-from registration_space_proxy import maintenance_loop_end
+from registration_proxy import maintenance_loop_end
 
 host, port, timeout = sys.argv[1:]
 previous = maintenance_loop_end(host, int(port))

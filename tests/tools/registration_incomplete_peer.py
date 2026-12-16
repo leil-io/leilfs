@@ -18,20 +18,22 @@ import socket
 import struct
 import time
 
-from registration_reordering_proxy import receive_packet, signal
-
-
-REGISTER_HOST = 1100
-REGISTER_SPACE = 1102
-REGISTER_HOST_REPLY = 1175
-QUERY_CHUNKS = 1180
-QUERY_REPLY = 1181
-REGISTER_CREDIT = 1183
-REGISTER_END = 1184
+from registration_proxy import (
+    SAU_CSTOMA_REGISTER_HOST as REGISTER_HOST,
+    SAU_CSTOMA_REGISTER_SPACE as REGISTER_SPACE,
+    SAU_MATOCS_REGISTER_HOST as REGISTER_HOST_REPLY,
+    SAU_MATOCS_QUERY_CHUNKS as QUERY_CHUNKS,
+    SAU_CSTOMA_QUERY_CHUNKS as QUERY_REPLY,
+    SAU_MATOCS_REGISTER_CHUNKS_CREDIT as REGISTER_CREDIT,
+    SAU_CSTOMA_REGISTER_CHUNKS_END as REGISTER_END,
+    build_packet,
+    receive_packet,
+    signal,
+)
 
 
 def send_packet(connection, packet_type, payload=b""):
-    connection.sendall(struct.pack("!II", packet_type, len(payload)) + payload)
+    connection.sendall(build_packet(packet_type, payload))
 
 
 def empty_query_reply(payload):

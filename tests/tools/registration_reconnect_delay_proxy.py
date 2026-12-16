@@ -9,24 +9,24 @@ The shell releases the held connection with the release marker.
 
 import argparse
 from pathlib import Path
-import select
-import socket
 import time
 
-from registration_reordering_proxy import receive_packet, signal
+from registration_proxy import (
+    SAU_CSTOMA_REGISTER_CHUNKS_END,
+    connected_proxy,
+    proxy_listener,
+    signal,
+)
 
 
-def forward(client, master, control):
-    while True:
-        readable, _, _ = select.select((client, master), (), (), 0.1)
-        for source in readable:
-            packet = receive_packet(source)
-            if packet is None:
-                return
-            kind, _, wire = packet
-            (master if source is client else client).sendall(wire)
-            if source is client and kind == 1184:  # REGISTER_CHUNKS_END
-                signal(str(control / "registered"))
+def forward(proxy, control):
+    for source, incoming in proxy.packets():
+        if incoming is None:
+            return
+        kind, _, wire = incoming
+        proxy.forward(source, wire)
+        if source is proxy.client and kind == SAU_CSTOMA_REGISTER_CHUNKS_END:
+            signal(str(control / "registered"))
 
 
 def main():
@@ -37,11 +37,7 @@ def main():
     parser.add_argument("--control", type=Path, required=True)
     args = parser.parse_args()
 
-    with socket.socket() as listener:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((args.host, args.listen_port))
-        listener.listen(4)
-        signal(str(args.control / "ready"))
+    with proxy_listener(args.host, args.listen_port, args.control / "ready", backlog=4) as listener:
         while True:
             client, _ = listener.accept()
             with client:
@@ -55,11 +51,8 @@ def main():
                     signal(str(args.control / "reconnect-released"))
 
                 try:
-                    with socket.create_connection(
-                        (args.host, args.master_port), timeout=5
-                    ) as master:
-                        master.settimeout(None)
-                        forward(client, master, args.control)
+                    with connected_proxy(client, args.host, args.master_port, timeout=5) as proxy:
+                        forward(proxy, args.control)
                 except (ConnectionError, TimeoutError):
                     # Promotion closes old-master sockets; the chunkserver retries.
                     continue

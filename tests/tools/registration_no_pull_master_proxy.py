@@ -7,14 +7,14 @@ Accept reconnects and log each event.
 """
 
 import argparse
-import select
-import socket
 
-from registration_reordering_proxy import receive_packet, signal
-
-REGISTER_CHUNKS_START = 1000 + 182
-REGISTER_CHUNKS_CREDIT = 1000 + 183
-REGISTER_CHUNKS_END = 1000 + 184
+from registration_proxy import (
+    SAU_MATOCS_REGISTER_CHUNKS_START as REGISTER_CHUNKS_START,
+    SAU_MATOCS_REGISTER_CHUNKS_CREDIT as REGISTER_CHUNKS_CREDIT,
+    SAU_CSTOMA_REGISTER_CHUNKS_END as REGISTER_CHUNKS_END,
+    connected_proxy,
+    proxy_listener,
+)
 
 
 def main():
@@ -26,40 +26,31 @@ def main():
     args = parser.parse_args()
 
     connection_count = 0
-    with socket.socket() as listener:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((args.host, args.listen_port))
-        listener.listen(4)
-        signal(args.ready_marker)
+    with proxy_listener(args.host, args.listen_port, args.ready_marker, backlog=4) as listener:
         while True:
             chunkserver, _ = listener.accept()
             connection_count += 1
             print(f"connection {connection_count} accepted", flush=True)
-            with chunkserver, socket.create_connection((args.host, args.master_port)) as master:
-                open_connection = True
-                while open_connection:
-                    readable, _, _ = select.select((chunkserver, master), (), (), 0.1)
-                    for source in readable:
-                        packet = receive_packet(source)
-                        if packet is None:
-                            side = "master" if source is master else "chunkserver"
-                            print(f"connection {connection_count} closed by {side}", flush=True)
-                            open_connection = False
-                            break
-                        packet_type, _, wire = packet
-                        if source is master:
-                            if packet_type in (REGISTER_CHUNKS_START, REGISTER_CHUNKS_CREDIT):
-                                print(f"connection {connection_count} dropped master packet "
-                                      f"{packet_type}", flush=True)
-                                continue
-                            chunkserver.sendall(wire)
+            with connected_proxy(chunkserver, args.host, args.master_port) as proxy:
+                chunkserver, master = proxy.client, proxy.master
+                for source, packet in proxy.packets():
+                    if packet is None:
+                        side = "master" if source is master else "chunkserver"
+                        print(f"connection {connection_count} closed by {side}", flush=True)
+                        break
+                    packet_type, _, wire = packet
+                    if source is master:
+                        if packet_type in (REGISTER_CHUNKS_START, REGISTER_CHUNKS_CREDIT):
+                            print(f"connection {connection_count} dropped master packet "
+                                  f"{packet_type}", flush=True)
                             continue
-                        if packet_type == REGISTER_CHUNKS_END:
-                            print(f"connection {connection_count} END received, killed",
-                                  flush=True)
-                            open_connection = False
-                            break
-                        master.sendall(wire)
+                        proxy.forward(source, wire)
+                        continue
+                    if packet_type == REGISTER_CHUNKS_END:
+                        print(f"connection {connection_count} END received, killed",
+                              flush=True)
+                        break
+                    proxy.forward(source, wire)
 
 
 if __name__ == "__main__":

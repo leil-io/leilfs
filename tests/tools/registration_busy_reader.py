@@ -12,7 +12,7 @@ import socket
 import struct
 import zlib
 
-from registration_reordering_proxy import receive_packet
+from registration_proxy import receive_packet
 
 
 READ = 1200
