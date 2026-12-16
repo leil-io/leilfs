@@ -44,7 +44,7 @@ This file lists noteworthy changes in LeilFS.
  - fix: build and test on Ubuntu 26.04 (#957)
  - fix: symlink legacy saunafs paths for packaging (#960)
  - perf(tests): accelerate common unit tests (#1015)
- - perf: add mount wan tuning options
+ - perf: add mount wan tuning options (#964)
 
 * LeilFS (5.12.0) (2026-09-23)
  - feat(fdb): add typed errors, throwing reads (#914)
