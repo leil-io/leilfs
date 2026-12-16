@@ -41,6 +41,7 @@
 #include "chunkserver/io_buffers.h"
 #include "common/metadata_cluster_member.h"
 #include "common/pcqueue.h"
+#include "protocol/SFSCommunication.h"
 
 constexpr auto kEmptyCallback = nullptr;
 constexpr auto kEmptyExtra = nullptr;
@@ -558,6 +559,20 @@ public:
 	/// @param ownerId The metadata server that asks for the unlock.
 	void eraseChunkLock(uint64_t chunkId, ChunkPartType chunkType, uint32_t ownerId);
 
+	/// @brief Releases a chunk lock no write session uses, at the request of its metadata server:
+	/// a client whose grant ended before it opened the part never opens it, so no session would
+	/// end the lock. The lock's version is not compared: outside identity mode it does not follow
+	/// version changes (followChunkLockVersion) and a session joins it whatever its version.
+	/// @param chunkId The ID of the locked chunk.
+	/// @param chunkType The type of the locked chunk.
+	/// @param ownerId The metadata server that asks for the release, 0 while not identified.
+	/// @param listenerId The asking connection's listener: before an Absent or OtherOwner answer
+	/// every completion queued on it is processed, the notice of a lock the asker marked and that
+	/// just ended with its session included, so the answer never overtakes that notice.
+	/// @return What became of the lock.
+	UnusedChunkLockRelease releaseUnusedChunkLock(uint64_t chunkId, ChunkPartType chunkType,
+	                                              uint32_t ownerId, uint32_t listenerId);
+
 	/// In identity mode, moves the lock's version to @p newVersion when the metadata server that
 	/// installed it changed the part's version, so its next write session finds its lock.
 	void followChunkLockVersion(uint64_t chunkId, ChunkPartType chunkType, uint32_t ownerId,
@@ -611,11 +626,13 @@ private:
 	/// @param pendingAddJobs The list of pending jobs associated with the locked chunk.
 	/// @return true if the lock entry was found and released, false otherwise.
 	/// In identity mode, a lock another metadata server than @p ownerId installed, or another
-	/// lock than @p identity, is left in place.
+	/// lock than @p identity, is left in place. With @p endStatus the lock's write end notice is
+	/// queued before the entry goes, so whoever finds no lock finds its notice already queued.
 	bool releaseChunkLockEntry(uint64_t chunkId, ChunkPartType chunkType, const char *callerName,
 	                           std::optional<uint32_t> ownerId, std::optional<uint64_t> identity,
 	                           uint32_t &lockJobId, uint32_t &listenerId,
-	                           std::vector<AddJobFunc> &pendingAddJobs);
+	                           std::vector<AddJobFunc> &pendingAddJobs,
+	                           std::optional<uint8_t> endStatus = std::nullopt);
 
 	/// Removes a lock job and its unsent notice packet, without calling its callback.
 	void dropLockJob(uint32_t lockJobId, uint32_t listenerId);

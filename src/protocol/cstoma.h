@@ -156,6 +156,12 @@ SAUNAFS_DEFINE_PACKET_SERIALIZATION(
 		ChunkPartType, chunkType,
 		uint8_t,   status)
 
+SAUNAFS_DEFINE_PACKET_VERSION(cstoma, releaseUnusedChunkLock, kDefault, 0)
+SAUNAFS_DEFINE_PACKET_SERIALIZATION(cstoma, releaseUnusedChunkLock,
+                                    SAU_CSTOMA_RELEASE_UNUSED_CHUNK_LOCK, kDefault, uint64_t,
+                                    chunkId, ChunkPartType, chunkType, uint32_t, chunkVersion,
+                                    uint32_t, lockId, uint8_t, result)
+
 SAUNAFS_DEFINE_PACKET_VERSION(cstoma, deleteChunk, kStandardAndXorChunks, 0)
 SAUNAFS_DEFINE_PACKET_VERSION(cstoma, deleteChunk, kECChunks, 1)
 SAUNAFS_DEFINE_PACKET_SERIALIZATION(

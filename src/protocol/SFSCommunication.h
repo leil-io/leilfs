@@ -562,6 +562,23 @@ enum class SugidClearMode : uint8_t {
 #define SAU_MATOCS_UNLOCK_CHUNK (1000U + 146U)
 /// version==0 chunkid:64 chunktype:16
 
+// 0x047B
+#define SAU_MATOCS_RELEASE_UNUSED_CHUNK_LOCK (1000U + 147U)
+/// version==0 chunkid:64 chunktype:16 chunkversion:32 lockid:32
+
+// 0x047C
+#define SAU_CSTOMA_RELEASE_UNUSED_CHUNK_LOCK (1000U + 148U)
+/// version==0 chunkid:64 chunktype:16 chunkversion:32 lockid:32 result:8
+
+// What a chunkserver did with a request to release a chunk lock no write session uses (a "///"
+// line here would be read as the packet layout of the command above by the Wireshark generator).
+enum class UnusedChunkLockRelease : uint8_t {
+	kReleased = 0,    ///< No session joined the lock or was opening it: the lock is gone.
+	kBusy = 1,        ///< A session joined the lock or is opening it: the lock stays.
+	kAbsent = 2,      ///< The part has no lock: it ended with its session or was never installed.
+	kOtherOwner = 3,  ///< The lock is another metadata server's: it stays.
+};
+
 // 0x047e
 #define SAU_MATOCS_REPLICATE_CHUNK (1000U + 150U)
 /// version==0 chunkid:64 chunkversion:32 chunktype:16 sources:(N * [ip:32 port:16 chunktype:8])
