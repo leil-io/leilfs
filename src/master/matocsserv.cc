@@ -242,7 +242,7 @@ struct matocsserventry {
 
 	// Bulk size negotiated for this connection at registration start.
 	uint32_t pullBulkSize{0};
-	/// Opening credits held until pull ordering is confirmed by REGISTER_SPACE.
+	/// Initial bulk credits held until REGISTER_SPACE confirms pull ordering.
 	uint32_t pullInitialCreditsPending{0};
 
 	/// Credit grants withheld because the global registration budget
@@ -421,21 +421,23 @@ static void matocsserv_assign_unassigned_query_generations() {
 
 // Defaults for the CHUNK_REGISTRATION_* configuration entries
 constexpr uint32_t kDefaultChunkRegistrationBulkSize = 1000;
-constexpr uint32_t kDefaultChunkRegistrationWindow = 4;
+constexpr uint32_t kDefaultChunkRegistrationMaxBulksInFlightPerCs = 4;
 constexpr uint32_t kDefaultChunkRegistrationChunksPerSecond = 500000;
 
 /// Chunks per registration bulk, dictated to pull-mode chunkservers.
 static uint32_t gChunkRegistrationBulkSize = kDefaultChunkRegistrationBulkSize;
 /// Bulks a pull-mode chunkserver may have in flight.
-static uint32_t gChunkRegistrationWindow = kDefaultChunkRegistrationWindow;
+static uint32_t gChunkRegistrationMaxBulksInFlightPerCs =
+    kDefaultChunkRegistrationMaxBulksInFlightPerCs;
 /// Global registration ingest budget, chunks per second; 0 disables pacing.
 /// This is the DOS guard for a mass reconnect (e.g. after a failover).
 static uint32_t gChunkRegistrationChunksPerSecond = kDefaultChunkRegistrationChunksPerSecond;
 
-uint32_t matocsserv_limit_chunk_registration_window(uint32_t bulkSize, uint32_t requestedWindow) {
+uint32_t matocsserv_limit_chunk_registration_bulks_in_flight(uint32_t bulkSize,
+                                                             uint32_t requestedBulksInFlight) {
 	sassert(bulkSize > 0 && bulkSize <= kMaxChunkRegistrationInFlightChunks);
-	sassert(requestedWindow > 0);
-	return std::min(requestedWindow, kMaxChunkRegistrationInFlightChunks / bulkSize);
+	sassert(requestedBulksInFlight > 0);
+	return std::min(requestedBulksInFlight, kMaxChunkRegistrationInFlightChunks / bulkSize);
 }
 
 /// Budget accounting for the current second.
@@ -1468,12 +1470,14 @@ void matocsserv_send_register_host_response(matocsserventry *eptr) {
 		        ? gChunkRegistrationBulkSize
 		        : std::min(gChunkRegistrationBulkSize, gChunkRegistrationChunksPerSecond);
 
-		// Defer budgeted opening credits until REGISTER_SPACE confirms pull
+		// Defer budgeted initial credits until REGISTER_SPACE confirms pull
 		// ordering, so forced-push streams cannot consume them.
-		// Without a budget, grant the opening window immediately.
+		// Without a budget, grant the initial bulk allowance immediately.
 		const uint32_t initialCredits =
-		    gChunkRegistrationChunksPerSecond == 0 ? gChunkRegistrationWindow : 0;
-		if (initialCredits == 0) { eptr->pullInitialCreditsPending = gChunkRegistrationWindow; }
+		    gChunkRegistrationChunksPerSecond == 0 ? gChunkRegistrationMaxBulksInFlightPerCs : 0;
+		if (initialCredits == 0) {
+			eptr->pullInitialCreditsPending = gChunkRegistrationMaxBulksInFlightPerCs;
+		}
 
 		OutputPacket startPacket;
 		matocs::registerChunksStart::serialize(startPacket.packet, eptr->pullBulkSize,
@@ -2335,7 +2339,7 @@ void matocsserv_sau_register_space(matocsserventry *eptr, const std::vector<uint
 		eptr->pullCreditsOwed = 0;
 	} else {
 		// A pull chunkserver sends REGISTER_SPACE before waiting for its first
-		// credit. Only now can the budgeted opening window be made payable.
+		// credit. Only now can initial credits enter the shared budget queue.
 		metrics::Counter::increment(eptr->pullInitialCreditsPending == 0
 		                                ? metrics::Counter::Master::CHUNK_REGISTRATION_UNPACED_START
 		                                : metrics::Counter::Master::CHUNK_REGISTRATION_PACED_START);
@@ -2924,27 +2928,30 @@ static void matocsserv_reload_chunk_query_cfg() {
 	    cfg_getuint32("ON_DEMAND_CHUNK_QUERY_LIMIT", kDefaultOnDemandChunkQueryLimit);
 	gChunkRegistrationBulkSize = cfg_get_minmaxvalue<uint32_t>(
 	    "CHUNK_REGISTRATION_BULK_SIZE", kDefaultChunkRegistrationBulkSize, 1, 100000);
-	const auto configuredWindow =
-	    cfg_get_minvalue<uint32_t>("CHUNK_REGISTRATION_WINDOW", kDefaultChunkRegistrationWindow, 1);
-	gChunkRegistrationWindow =
-	    matocsserv_limit_chunk_registration_window(gChunkRegistrationBulkSize, configuredWindow);
-	if (gChunkRegistrationWindow != configuredWindow) {
+	const auto configuredBulksInFlight =
+	    cfg_get_minvalue<uint32_t>("CHUNK_REGISTRATION_MAX_BULKS_IN_FLIGHT_PER_CS",
+		                           kDefaultChunkRegistrationMaxBulksInFlightPerCs, 1);
+	gChunkRegistrationMaxBulksInFlightPerCs = matocsserv_limit_chunk_registration_bulks_in_flight(
+	    gChunkRegistrationBulkSize, configuredBulksInFlight);
+	if (gChunkRegistrationMaxBulksInFlightPerCs != configuredBulksInFlight) {
 		safs::log_warn(
-		    "CHUNK_REGISTRATION_WINDOW={} with CHUNK_REGISTRATION_BULK_SIZE={} would admit "
-		    "{} chunks per chunkserver; clamping the window to {} to keep at most {} in flight",
-		    configuredWindow, gChunkRegistrationBulkSize,
-		    static_cast<uint64_t>(configuredWindow) * gChunkRegistrationBulkSize,
-		    gChunkRegistrationWindow, kMaxChunkRegistrationInFlightChunks);
+		    "CHUNK_REGISTRATION_MAX_BULKS_IN_FLIGHT_PER_CS={} with "
+		    "CHUNK_REGISTRATION_BULK_SIZE={} would admit "
+		    "{} chunks per chunkserver; clamping to {} bulks to keep at most {} chunks in flight",
+		    configuredBulksInFlight, gChunkRegistrationBulkSize,
+		    static_cast<uint64_t>(configuredBulksInFlight) * gChunkRegistrationBulkSize,
+		    gChunkRegistrationMaxBulksInFlightPerCs, kMaxChunkRegistrationInFlightChunks);
 	}
 	gChunkRegistrationChunksPerSecond = cfg_getuint32("CHUNK_REGISTRATION_CHUNKS_PER_SECOND",
 	                                                  kDefaultChunkRegistrationChunksPerSecond);
 	if (gChunkRegistrationChunksPerSecond == 0) {
 		safs::log_warn(
 		    "CHUNK_REGISTRATION_CHUNKS_PER_SECOND=0 disables global pull-registration pacing; "
-		    "each new chunkserver may have up to {} chunks in flight (window {} x bulk {}). "
+		    "each new chunkserver may have up to {} chunks in flight ({} bulks x {} chunks). "
 		    "Set a non-zero budget before a large simultaneous reconnect",
-		    static_cast<uint64_t>(gChunkRegistrationWindow) * gChunkRegistrationBulkSize,
-		    gChunkRegistrationWindow, gChunkRegistrationBulkSize);
+		    static_cast<uint64_t>(gChunkRegistrationMaxBulksInFlightPerCs) *
+		        gChunkRegistrationBulkSize,
+		    gChunkRegistrationMaxBulksInFlightPerCs, gChunkRegistrationBulkSize);
 	}
 }
 

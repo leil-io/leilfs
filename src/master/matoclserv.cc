@@ -193,11 +193,11 @@ struct LockWait {
 /// A client request waiting for chunk-location discovery. Reads use the available
 /// results on replay; version-changing mutations require a matching confirmation.
 struct DeferredChunkLocationWait {
-	uint64_t chunkId = 0;
-	PacketHeader header{};
-	std::vector<uint8_t> requestData;
-	ChunkMutationDiscovery discovery;
-	SteadyTimePoint deadline{};
+	uint64_t chunkId = 0;              ///< Chunk whose locations the request needs.
+	PacketHeader header{};             ///< Original request type and payload length.
+	std::vector<uint8_t> requestData;  ///< Original payload retained for replay.
+	ChunkMutationDiscovery discovery;  ///< Chunk/version confirmation and peer-set generation.
+	SteadyTimePoint deadline{};        ///< Original discovery deadline, preserved across retries.
 };
 
 ///< This looks to be the client type.

@@ -211,9 +211,9 @@ TEST(MatocsservChunkQuerySplitTests, PacksIdsRatherThanSendingThemOneByOne) {
 }
 
 TEST(MatocsservChunkRegistrationConfigTests, CapsRecordsInFlightPerChunkserver) {
-	EXPECT_EQ(4U, matocsserv_limit_chunk_registration_window(1000, 4));
-	EXPECT_EQ(100U, matocsserv_limit_chunk_registration_window(1000, 1000));
-	EXPECT_EQ(1U, matocsserv_limit_chunk_registration_window(100000, 2));
+	EXPECT_EQ(4U, matocsserv_limit_chunk_registration_bulks_in_flight(1000, 4));
+	EXPECT_EQ(100U, matocsserv_limit_chunk_registration_bulks_in_flight(1000, 1000));
+	EXPECT_EQ(1U, matocsserv_limit_chunk_registration_bulks_in_flight(100000, 2));
 }
 
 namespace {

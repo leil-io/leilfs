@@ -8,7 +8,8 @@ FILE_COUNT=10
 target_seed=123
 
 master_extra_config='CHUNK_REGISTRATION_CHUNKS_PER_SECOND = 100'
-master_extra_config+='|CHUNK_REGISTRATION_BULK_SIZE = 1|CHUNK_REGISTRATION_WINDOW = 1'
+master_extra_config+='|CHUNK_REGISTRATION_BULK_SIZE = 1'
+master_extra_config+='|CHUNK_REGISTRATION_MAX_BULKS_IN_FLIGHT_PER_CS = 1'
 master_extra_config+='|CHUNKS_LOOP_MIN_TIME = 1|CHUNKS_LOOP_MAX_CPU = 90'
 # Isolate destination admission from the existing startup/disconnect delays.
 master_extra_config+='|OPERATIONS_DELAY_INIT = 0|OPERATIONS_DELAY_DISCONNECT = 0'

@@ -26,7 +26,8 @@ elif [[ "$DISCOVERY_FAILURE_MODE" == limit ]]; then
 fi
 
 master_config='CHUNK_REGISTRATION_CHUNKS_PER_SECOND = 100'
-master_config+='|CHUNK_REGISTRATION_BULK_SIZE = 1|CHUNK_REGISTRATION_WINDOW = 1'
+master_config+='|CHUNK_REGISTRATION_BULK_SIZE = 1'
+master_config+='|CHUNK_REGISTRATION_MAX_BULKS_IN_FLIGHT_PER_CS = 1'
 master_config+='|ON_DEMAND_CHUNK_QUERY_TIMEOUT_MS = 3000'
 master_config+="|ON_DEMAND_CHUNK_QUERY_LIMIT = $query_limit"
 

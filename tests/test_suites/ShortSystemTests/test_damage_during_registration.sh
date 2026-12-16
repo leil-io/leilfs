@@ -5,7 +5,7 @@ timeout_set '1 minute'
 
 master_extra_config='CHUNK_REGISTRATION_CHUNKS_PER_SECOND = 5'
 master_extra_config+='|CHUNK_REGISTRATION_BULK_SIZE = 1'
-master_extra_config+='|CHUNK_REGISTRATION_WINDOW = 1'
+master_extra_config+='|CHUNK_REGISTRATION_MAX_BULKS_IN_FLIGHT_PER_CS = 1'
 
 # Delay background repair so only registration can change the part count.
 master_extra_config+='|OPERATIONS_DELAY_INIT = 3600'

@@ -12,7 +12,8 @@ REGISTRATION_PARTS_PER_SECOND=10
 # Pace registration so it lasts well beyond the start of repair, and run the
 # maintenance loop quickly with no startup delay.
 master_extra_config="CHUNK_REGISTRATION_CHUNKS_PER_SECOND = ${REGISTRATION_PARTS_PER_SECOND}"
-master_extra_config+='|CHUNK_REGISTRATION_BULK_SIZE = 1|CHUNK_REGISTRATION_WINDOW = 1'
+master_extra_config+='|CHUNK_REGISTRATION_BULK_SIZE = 1'
+master_extra_config+='|CHUNK_REGISTRATION_MAX_BULKS_IN_FLIGHT_PER_CS = 1'
 master_extra_config+='|CHUNKS_LOOP_MIN_TIME = 1|CHUNKS_LOOP_MAX_CPU = 90'
 master_extra_config+='|OPERATIONS_DELAY_INIT = 0|ACCEPTABLE_DIFFERENCE = 1.0'
 

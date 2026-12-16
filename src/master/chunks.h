@@ -134,11 +134,11 @@ uint8_t chunk_set_next_chunkid(uint64_t nextChunkIdToBeSet);
 void chunk_dump(void);
 #else
 struct ChunkPartState {
-	uint32_t chunkVersion{};
-	uint32_t partVersion{};
-	bool valid{};
-	bool busy{};
-	bool todel{};
+	uint32_t chunkVersion{};  ///< Current chunk version in master metadata.
+	uint32_t partVersion{};   ///< Version recorded for this chunkserver's part.
+	bool valid{};             ///< Part is marked valid, including while busy.
+	bool busy{};              ///< Part has an outstanding chunk operation.
+	bool todel{};             ///< Part is on a disk marked for removal.
 };
 
 /// Reads a known part's version and flags; false if the chunk or part is absent.

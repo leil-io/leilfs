@@ -299,14 +299,14 @@ behavior as reaching the query limit.
 *CHUNK_REGISTRATION_BULK_SIZE*:: Number of chunks per bulk this master
 dictates to chunkservers registering through the master-driven (pull)
 protocol (default is 1000, range 1..100000). Together with
-*CHUNK_REGISTRATION_WINDOW*, it can admit no more than 100000 chunks per
-chunkserver at a time.
+*CHUNK_REGISTRATION_MAX_BULKS_IN_FLIGHT_PER_CS*, it bounds each chunkserver
+to at most 100000 chunks in flight.
 
-*CHUNK_REGISTRATION_WINDOW*:: Number of registration bulks a chunkserver may
-have in flight before waiting for this master's credit grants (default is 4,
-minimum is 1). Its effective value is capped so that
-CHUNK_REGISTRATION_WINDOW x CHUNK_REGISTRATION_BULK_SIZE never exceeds 100000;
-the master logs a warning when it clamps a configured value.
+*CHUNK_REGISTRATION_MAX_BULKS_IN_FLIGHT_PER_CS*:: Maximum registration bulks
+in flight per chunkserver (default is 4, minimum is 1). Each bulk requires a
+credit from the master. The effective limit is capped so its product with
+CHUNK_REGISTRATION_BULK_SIZE never exceeds 100000 chunks; the master logs a
+warning when it clamps a configured value.
 
 *CHUNK_REGISTRATION_CHUNKS_PER_SECOND*:: Global chunk-registration ingest
 budget, in chunks per second, shared by all chunkservers registering through
@@ -317,23 +317,19 @@ promise or a hardware-independent optimum. Setting it to 0 disables pacing.
 With that setting, the master logs a warning at startup and reload, and each
 unpaced registration is counted by the metadata_chunk_registration_total metric.
 +
-The budget is a shared pool, not a per-server quota, and normally limits the
-rate at which registration work is admitted across all chunkservers. However,
-the opening window is handled differently: when the budget is unlimited, it
-is granted immediately rather than paced.
-With the default values, this allows 4000 chunks per chunkserver to be
-enqueued immediately, so N chunkservers reconnecting at once can enqueue
-N x 4000 chunks. A chunkserver sends each bulk only when it holds a credit;
-after the opening window the master grants one more each time it finishes
-processing a bulk. This bounds the work in flight to
-CHUNK_REGISTRATION_WINDOW x CHUNK_REGISTRATION_BULK_SIZE per chunkserver,
-capped at 100000 chunks.
-When a non-zero budget is configured, the opening window is also subject to
-the budget and is released at the configured rate, removing the initial burst.
-The default is shared across the whole cluster, not per chunkserver. Override
-it only after measuring registration throughput and client-operation latency in
-a representative environment. Avoid setting it too low, as registration after
-a failover can then take substantially longer.
+The budget is shared across the cluster, not reserved per chunkserver.
+With a non-zero budget, both initial credits and credits replacing processed
+bulks consume that budget before they are granted. The per-chunkserver bulk
+limit caps work in flight; it does not bypass pacing.
++
+Only with pacing disabled are initial credits granted immediately. With the
+default bulk size of 1000 and limit of 4 bulks, each chunkserver can then send
+up to 4000 chunks immediately, or N x 4000 across N reconnecting chunkservers.
+The master grants a replacement credit after processing each bulk.
++
+Tune the budget after measuring registration throughput and client-operation
+latency in a representative environment. A low budget can substantially
+lengthen inventory registration after failover.
 
 *PRIORITIZE_DATA_PARTS*:: When set, master server will prioritize data parts in
 EC goals to land in the chunkservers with higher percentage of available space.
