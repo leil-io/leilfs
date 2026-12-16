@@ -387,11 +387,12 @@ IChunk *hddChunkFindOrCreatePlusLock(IDisk *disk, uint64_t chunkid,
 				if (attrStatus != SAUNAFS_STATUS_OK) {
 					// The chunk was found as available, but we can not
 					// update its attributes, let's recreate it only if
-					// requested. Its files go from its own disk; the new
-					// part is on the disk asked for, as a scan of another
-					// disk replaces it with the copy found there.
+					// requested. Its files go from its own disk, unless that
+					// disk is read-only; the new part is on the disk asked
+					// for, as a scan of another disk replaces it with the
+					// copy found there.
 					if (creationMode != disk::ChunkGetMode::kFindOnly) {
-						effectiveDisk->unlinkChunk(chunk);
+						if (!effectiveDisk->isReadOnly()) { effectiveDisk->unlinkChunk(chunk); }
 						chunksMapLock.lock();
 						chunk = hddRecreateChunk(disk, chunk, chunkid, chunkType);
 						return chunk;

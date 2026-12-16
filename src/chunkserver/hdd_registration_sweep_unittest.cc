@@ -387,6 +387,24 @@ TEST_F(RegistrationDiskScanCopyTests, KeepsTheOlderCopyWhenTheNewerWithoutDataIs
 	EXPECT_EQ(0U, listedParts(newer));
 }
 
+TEST_F(RegistrationDiskScanCopyTests, KeepsACopyWithoutDataOnAReadOnlyDisk) {
+	IDisk *newer = addDisk("newer");
+	setReadOnly(newer);
+	const auto newerFiles = writeCopy(newer, 2, false);
+	scan(newer);
+	ASSERT_EQ(std::make_pair(newer, 2U), copyInUse());
+
+	// The older copy takes the place of the copy in use, whose files stay on
+	// its read-only disk.
+	IDisk *older = addDisk("older");
+	const auto olderFiles = writeCopy(older, 1);
+	scan(older);
+
+	EXPECT_EQ(std::make_pair(older, 1U), copyInUse());
+	EXPECT_TRUE(std::filesystem::exists(olderFiles.meta));
+	EXPECT_TRUE(std::filesystem::exists(newerFiles.meta));
+}
+
 TEST_F(RegistrationDiskScanCopyTests, ReplacesACopyOnAnotherDiskInItsOwnDisksListOnly) {
 	IDisk *older = addDisk("older");
 	const auto olderFiles = writeCopy(older, 1);
