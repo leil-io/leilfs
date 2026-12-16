@@ -412,16 +412,16 @@ void MasterConn::pumpPullRegistration() {
 	}
 }
 
-void MasterConn::checkPullRegistration() {
+void MasterConn::checkPullRegistration(SteadyTimePoint now) {
 	if (registrationStatus_ == RegistrationStatus::kChunksRegistering) {
-		if (pullCredits_ > 0 && pullSweepRetryTimeout_.expired()) {
+		if (pullCredits_ > 0 && now >= pullSweepRetryTimeout_.deadline()) {
 			pumpPullRegistration();
 		}
 		return;
 	}
 
 	if (registrationStatus_ != RegistrationStatus::kAwaitingPullStart ||
-	    !pullStartTimeout_.expired()) {
+	    now < pullStartTimeout_.deadline()) {
 		return;
 	}
 

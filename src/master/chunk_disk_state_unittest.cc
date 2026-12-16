@@ -54,8 +54,7 @@ namespace {
 // Own fake connections and logical time here. Narrow fixture helpers hide the
 // connection layout; scheduling, replies and chunk writes use production code.
 struct Access {
-	using Connection =
-	    std::unique_ptr<matocsserventry, decltype(&matocsserv_test::destroy_connection)>;
+	using Connection = std::unique_ptr<matocsserventry, decltype(&matocsserv_test_connection_free)>;
 	inline static std::vector<Connection> servers;
 	inline static SteadyTimePoint now;
 	inline static std::size_t work = 0;
@@ -65,8 +64,10 @@ struct Access {
 			now = SteadyClock::now();
 			work = 0;
 		}
-		Connection server(matocsserv_test::create_connection(entry, version),
-		                  matocsserv_test::destroy_connection);
+		Connection server(matocsserv_test_connection(&entry, /*ip=*/0, /*port=*/0, version,
+		                                             /*listed=*/false, /*timeoutMs=*/60'000,
+		                                             /*registrationStarted=*/true),
+		                  matocsserv_test_connection_free);
 		servers.push_back(std::move(server));
 		return entry.eptr;
 	}

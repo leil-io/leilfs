@@ -27,7 +27,6 @@
 #include <thread>
 #include <mutex>
 #include <set>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1788,11 +1787,17 @@ TEST_F(RegistrationSweepTests, ConnectionRetriesWithRetainedCredit) {
 	ASSERT_EQ(connection.registrationStatus(), RegistrationStatus::kAwaitingPullStart);
 	auto start = matocs::registerChunksStart::build(1, 1);
 	removeHeaderInPlace(start);
+	const auto beforeStart = SteadyClock::now();
 	connection.onRegisterChunksStart(start);
 	EXPECT_EQ(connection.registrationStatus(), RegistrationStatus::kChunksRegistering);
 	hddChunkRelease(chunk);
-	std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-	connection.checkPullRegistration();
+	// Unlocking alone must not bypass the one-second retry delay.
+	connection.checkPullRegistration(beforeStart + std::chrono::milliseconds(999));
+	{
+		std::lock_guard chunksMapLockGuard(gChunksMapMutex);
+		EXPECT_EQ(chunk->registrationEpoch(), 0U);
+	}
+	connection.checkPullRegistration(SteadyClock::now() + std::chrono::milliseconds(1100));
 	{
 		std::lock_guard chunksMapLockGuard(gChunksMapMutex);
 		EXPECT_NE(chunk->registrationEpoch(), 0U);

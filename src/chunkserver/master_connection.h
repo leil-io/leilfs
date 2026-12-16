@@ -60,6 +60,7 @@ inline bool gForcePushRegistration;
 // Forward declaration
 class MasterJobPool;
 class MasterConnOutputQueueTests;
+class MasterConnTestFixture;
 
 /// @brief Enum representing the connection mode to the Metadata Server (MDS).
 enum class ConnectionMode : std::uint8_t {
@@ -164,7 +165,8 @@ public:
 
 	/// Handles the pull-start timeout and retries sweeps deferred by locked chunks.
 	/// Called periodically from the event loop.
-	void checkPullRegistration();
+	/// @param now Monotonic clock snapshot used to check registration deadlines.
+	void checkPullRegistration(SteadyTimePoint now = SteadyClock::now());
 
 	int initConnect();
 
@@ -449,5 +451,5 @@ private:
 	std::string tlsCaCertFile_;  ///< Path to the TLS CA certificate file.
 	int lastHandshakeError_{0};  ///< Last error code from TLS handshake.
 	friend class MasterConnOutputQueueTests;
-	friend class MasterConnSpaceReportTests;
+	friend class MasterConnTestFixture;
 };

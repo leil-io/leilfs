@@ -248,8 +248,18 @@ csdbentry *matocsserv_get_csdb(matocsserventry* eptr);
 /// A connected chunkserver entry for unit tests, linked with @p entry both ways when one is
 /// given, so the chunk registry addresses it and sends to it as it does to a registered one.
 /// Listed connections also participate in client query fan-out and target cleanup.
+/// @param entry Database entry to link, or nullptr for tests that register through the handler.
+/// @param ip Chunkserver service address.
+/// @param port Chunkserver service port.
+/// @param version Advertised chunkserver version.
+/// @param listed Whether the master connection list owns the connection.
+/// @param timeoutMs Communication timeout used by query and refresh deadlines.
+/// @param registrationStarted Begin host registration without requiring an identity exchange.
 matocsserventry *matocsserv_test_connection(csdbentry *entry, uint32_t ip, uint16_t port,
-                                            uint32_t version, bool listed = false);
+                                            uint32_t version, bool listed = false,
+                                            uint32_t timeoutMs = 0,
+                                            bool registrationStarted = false);
+/// Removes a listed or standalone fixture connection, clearing its database link if still current.
 void matocsserv_test_connection_free(matocsserventry *eptr);
 
 /// Handles query replies for discovery and disk-state refreshes.
@@ -299,8 +309,6 @@ std::size_t matocsserv_process_disk_state_refreshes(std::chrono::microseconds ti
 
 // Socket-free fixture support; connection internals remain private to matocsserv.cc.
 namespace matocsserv_test {
-matocsserventry *create_connection(csdbentry &entry, uint32_t version);
-void destroy_connection(matocsserventry *server);
 std::vector<std::vector<uint8_t>> take_output_packets(matocsserventry *server);
 void rehash_disk_state_refreshes(matocsserventry *server);
 void fill_output_packets(matocsserventry *server);

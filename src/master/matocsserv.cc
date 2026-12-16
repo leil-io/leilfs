@@ -287,24 +287,6 @@ struct matocsserventry {
 
 namespace matocsserv_test {
 
-matocsserventry *create_connection(csdbentry &entry, uint32_t version) {
-	auto server = std::make_unique<matocsserventry>();
-	server->mode = ChunkserverConnectionMode::CONNECTED;
-	server->sock = -1;
-	server->pdescpos = -1;
-	server->version = version;
-	server->timeout = kDefaultChunkserverTimeoutMs;
-	server->csdb = &entry;
-	server->registrationState.begin(false, version);
-	entry.eptr = server.release();
-	return entry.eptr;
-}
-
-void destroy_connection(matocsserventry *server) {
-	server->csdb->eptr = nullptr;
-	delete server;
-}
-
 std::vector<std::vector<uint8_t>> take_output_packets(matocsserventry *server) {
 	std::vector<std::vector<uint8_t>> packets;
 	for (auto &packet : server->outputPackets) { packets.push_back(std::move(packet.packet)); }
@@ -456,7 +438,8 @@ csdbentry *matocsserv_get_csdb(matocsserventry *eptr) {
 }
 
 matocsserventry *matocsserv_test_connection(csdbentry *entry, uint32_t ip, uint16_t port,
-                                            uint32_t version, bool listed) {
+                                            uint32_t version, bool listed, uint32_t timeoutMs,
+                                            bool registrationStarted) {
 	auto *eptr = new matocsserventry();
 	eptr->mode = ChunkserverConnectionMode::CONNECTED;
 	eptr->sock = -1;
@@ -464,12 +447,13 @@ matocsserventry *matocsserv_test_connection(csdbentry *entry, uint32_t ip, uint1
 	eptr->version = version;
 	eptr->servip = ip;
 	eptr->servport = port;
-	eptr->timeout = 0;
+	eptr->timeout = timeoutMs;
 	eptr->usedspace = eptr->totalspace = eptr->todelusedspace = eptr->todeltotalspace = 0;
 	eptr->chunkscount = eptr->todelchunkscount = eptr->errorcounter = 0;
 	eptr->rrepcounter = eptr->wrepcounter = eptr->delcounter = 0;
 	eptr->load_factor = 0;
 	eptr->csdb = entry;
+	if (registrationStarted) { eptr->registrationState.begin(false, version); }
 	if (entry != nullptr) { entry->eptr = eptr; }
 	if (listed) { matocsservList.emplace_back(eptr); }
 	return eptr;

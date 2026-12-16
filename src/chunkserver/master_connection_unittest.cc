@@ -42,6 +42,7 @@
 #include "chunkserver/bgjobs.h"
 #include "chunkserver/hddspacemgr.h"
 #include "chunkserver/master_connection.h"
+#include "chunkserver/master_connection_test_fixture.h"
 #include "chunkserver/masterconn.h"
 #include "common/chunk_version_with_todel_flag.h"
 #include "common/slice_traits.h"
@@ -976,17 +977,12 @@ TEST(MasterConnectionTests, IdentityTrackingStartsBeforeTheFirstFenceAndPairsCom
 	EXPECT_TRUE(fence->trackingEnabled());
 }
 
-class MasterConnOutputQueueTests : public testing::Test {
+class MasterConnOutputQueueTests : public MasterConnTestFixture {
 protected:
 	MasterConn masterConn_{"", "", "", std::shared_ptr<MasterJobPool>{},
 	                       std::shared_ptr<MasterJobPool>{}};
 
-	MessageBuffer popNextPacket() {
-		auto &packets = masterConn_.nextOutputPacketQueue();
-		auto packet = std::move(packets.front().packet);
-		packets.pop();
-		return packet;
-	}
+	MessageBuffer popNextPacket() { return pop(masterConn_); }
 
 	void markOrdinaryHeadPartiallySent() { masterConn_.outputPackets_.front().bytesSent = 1; }
 

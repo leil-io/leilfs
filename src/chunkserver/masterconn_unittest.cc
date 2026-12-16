@@ -36,6 +36,7 @@
 #include "chunkserver-common/hdd_utils.h"
 #include "chunkserver/hddspacemgr.h"
 #include "chunkserver/master_connection.h"
+#include "chunkserver/master_connection_test_fixture.h"
 #include "chunkserver/masterconn.h"
 #include "config/cfg.h"
 #include "protocol/cstoma.h"
@@ -56,7 +57,7 @@ TEST(MasterConnStatsTests, PeakIsNeverLoweredByADrainingBacklog) {
 	EXPECT_EQ(masterconn_sample_max_jobs_count(true, 5, 1, 0), 5U);
 }
 
-class MasterConnSpaceReportTests : public testing::Test {
+class MasterConnSpaceReportTests : public MasterConnTestFixture {
 protected:
 	void SetUp() override {
 		std::lock_guard disksLockGuard(gDisksMutex);
@@ -70,6 +71,8 @@ protected:
 		gDisks.push_back(std::move(disk));
 		savedSpaceChanged_ = gHddSpaceChanged.exchange(false);
 		savedForcePush_ = std::exchange(gForcePushRegistration, false);
+		// Advance this deadline explicitly in timeout tests; report tests must not expire it.
+		savedStartTimeout_ = std::exchange(gPullRegistrationStartTimeout_s, 60);
 	}
 
 	void TearDown() override {
@@ -79,6 +82,7 @@ protected:
 		gDisks.clear();
 		gHddSpaceChanged.store(savedSpaceChanged_);
 		gForcePushRegistration = savedForcePush_;
+		gPullRegistrationStartTimeout_s = savedStartTimeout_;
 	}
 
 	MasterConn &addConnection(std::size_t index = 0) {
@@ -108,21 +112,8 @@ protected:
 	}
 
 	void expirePullStart(MasterConn &connection) {
-		connection.pullStartTimeout_ = Timeout(std::chrono::seconds(0));
-		connection.checkPullRegistration();
-	}
-
-	void setPhase(MasterConn &connection, RegistrationStatus status) {
-		connection.registrationStatus_ = status;
-	}
-
-	MessageBuffer pop(MasterConn &connection) {
-		auto &queue = connection.nextOutputPacketQueue();
-		EXPECT_FALSE(queue.empty());
-		if (queue.empty()) { return {}; }
-		auto packet = std::move(queue.front().packet);
-		queue.pop();
-		return packet;
+		connection.checkPullRegistration(SteadyClock::now() +
+		                                 std::chrono::seconds(gPullRegistrationStartTimeout_s));
 	}
 
 	void expectRegistrationTail(MasterConn &connection) {
@@ -161,6 +152,7 @@ protected:
 	CmrDisk *disk_{nullptr};
 	bool savedSpaceChanged_{false};
 	bool savedForcePush_{false};
+	uint32_t savedStartTimeout_{0};
 };
 
 class MasterConnHddReportTests : public MasterConnSpaceReportTests {
@@ -174,8 +166,6 @@ protected:
 		ASSERT_TRUE(gDamagedChunks.empty());
 		ASSERT_TRUE(gNewChunks.empty());
 		savedErrorCounter_ = gErrorCounter.exchange(0);
-		// Keep the pending-START state from triggering timeout fallback during these tests.
-		savedStartTimeout_ = std::exchange(gPullRegistrationStartTimeout_s, 60);
 	}
 
 	void TearDown() override {
@@ -192,7 +182,6 @@ protected:
 			gDamagedChunks.clear();
 		}
 		gErrorCounter.store(savedErrorCounter_);
-		gPullRegistrationStartTimeout_s = savedStartTimeout_;
 		MasterConnSpaceReportTests::TearDown();
 	}
 
@@ -239,7 +228,6 @@ protected:
 	}
 
 	uint32_t savedErrorCounter_{0};
-	uint32_t savedStartTimeout_{0};
 };
 
 TEST_F(MasterConnHddReportTests, SendsNegativeReportsAfterSpaceBeforePullStart) {
@@ -477,9 +465,17 @@ TEST_F(MasterConnSpaceReportTests, LatePeerGetsFreshSnapshotAfterSharedChangeWas
 TEST_F(MasterConnSpaceReportTests, StartTimeoutDoesNotPushOnConfirmedPullSocket) {
 	auto &connection = addConnection();
 	makeDiskReady();
+	const auto beforeRegistration = SteadyClock::now();
 	registerHost(connection);
 	ASSERT_EQ(RegistrationStatus::kAwaitingPullStart, connection.registrationStatus());
 	connection.resetPackets();
+
+	// An early check must leave the same socket waiting for START.
+	connection.checkPullRegistration(beforeRegistration +
+	                                 std::chrono::seconds(gPullRegistrationStartTimeout_s - 1));
+	EXPECT_EQ(ConnectionMode::CONNECTED, connection.mode());
+	EXPECT_EQ(RegistrationStatus::kAwaitingPullStart, connection.registrationStatus());
+	EXPECT_TRUE(connection.isOutputQueueEmpty());
 
 	expirePullStart(connection);
 
