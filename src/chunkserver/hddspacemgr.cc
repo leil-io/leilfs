@@ -2816,8 +2816,8 @@ static inline void hddAddChunkFromDiskScan(IDisk *disk,
 	// part, cannot be used: leave it where it is.
 	if (std::filesystem::path(fullname).filename() !=
 	    chunk->generateMetadataFilenameForVersion(version)) {
-		safs::log_warn("hddAddChunkFromDiskScan: skipping {}, which is not named as a part of "
-		               "its type is named now",
+		safs::log_warn("hddAddChunkFromDiskScan: skipping {}: not in the current part file name "
+		               "format",
 		               fullname);
 		if (isNewChunk) {
 			hddDeleteChunkFromRegistry(chunk);

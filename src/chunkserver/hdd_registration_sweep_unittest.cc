@@ -471,6 +471,31 @@ TEST_F(RegistrationDiskScanCopyTests, DeletesAReplacedCopyOnAWritableDiskWhenThe
 	EXPECT_FALSE(std::filesystem::exists(olderFiles.data));
 }
 
+TEST_F(RegistrationDiskScanCopyTests, SkipsAPartUnderTheRetiredEcName) {
+	const auto type = slice_traits::ec::ChunkPartType(3, 2, 1);
+	IDisk *disk = addDisk("disk");
+	const auto current = writeCopy(disk, 1, true, type);
+
+	// A newer copy under the retired "ec_" form of the name.
+	const auto retire = [](std::string path) {
+		path.replace(path.rfind("ec2_"), 4, "ec_");
+		return path;
+	};
+	const auto newer = filesOf(disk, 2, type);
+	const std::string retiredMeta = retire(newer.meta);
+	const std::string retiredData = retire(newer.data);
+	std::ofstream(retiredMeta).flush();
+	std::ofstream(retiredData).flush();
+
+	scan(disk);
+
+	EXPECT_EQ(std::make_pair(disk, 1U), copyInUse(type));
+	EXPECT_EQ(1U, listedParts(disk));
+	EXPECT_TRUE(std::filesystem::exists(current.meta));
+	EXPECT_TRUE(std::filesystem::exists(retiredMeta));
+	EXPECT_TRUE(std::filesystem::exists(retiredData));
+}
+
 TEST_F(RegistrationDiskScanCopyTests, TruncateRefusesToGrowASlicePartPastItsMaximum) {
 	const std::vector<ChunkPartType> types = {slice_traits::xors::ChunkPartType(2, 1),
 	                                          slice_traits::ec::ChunkPartType(3, 2, 1)};
