@@ -1,12 +1,14 @@
 name: cleanup caches by a branch
 on:
-  pull_request_target:
+  pull_request:
     types:
       - closed
 
 jobs:
   cleanup:
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
     steps:
       - name: Cleanup
         run: |
