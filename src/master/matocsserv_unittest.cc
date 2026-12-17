@@ -52,8 +52,10 @@
 
 // Exercise the existing packet handlers while keeping the connection definition private.
 void matocsserv_sau_register_host(matocsserventry *, const std::vector<uint8_t> &);
+void matocsserv_sau_register_chunks(matocsserventry *, const std::vector<uint8_t> &);
 void matocsserv_sau_register_space(matocsserventry *, const std::vector<uint8_t> &);
 void matocsserv_sau_register_chunks_end(matocsserventry *, const std::vector<uint8_t> &);
+void matocsserv_pull_registration_budget_tick();
 void matocsserv_flush_chunk_queries();
 void matocsserv_pending_chunk_queries_check();
 void matocsserv_serve(const std::vector<pollfd> &);
@@ -358,6 +360,44 @@ protected:
 	std::vector<matocsserventry *> connections;
 };
 
+class MatocsservRegistrationCreditTest : public MatocsservInventoryTest {
+protected:
+	void SetUp() override {
+		MatocsservInventoryTest::SetUp();
+		// Start a fresh budget window, then keep the cached event-loop time fixed.
+		eventloop_updatetime();
+		const auto previousSecond = eventloop_time();
+		while (eventloop_time() == previousSecond) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			eventloop_updatetime();
+		}
+	}
+
+	matocsserventry *peer() {
+		auto *server = connect(kFirstVersionWithPullChunkRegistration, true);
+		matocsserv_test::take_output_packets(server);
+		return server;
+	}
+
+	static void bulk(matocsserventry *server) {
+		auto packet = cstoma::registerChunks::build(std::vector<ChunkWithVersionAndType>{});
+		removeHeaderInPlace(packet);
+		matocsserv_sau_register_chunks(server, packet);
+	}
+
+	static uint32_t credits(matocsserventry *server) {
+		uint32_t total = 0;
+		for (auto &packet : matocsserv_test::take_output_packets(server)) {
+			verifyHeader(packet, SAU_MATOCS_REGISTER_CHUNKS_CREDIT);
+			removeHeaderInPlace(packet);
+			uint32_t granted = 0;
+			matocs::registerChunksCredit::deserialize(packet, granted);
+			total += granted;
+		}
+		return total;
+	}
+};
+
 class MatocsservQueryAccountingTest : public MatocsservInventoryTest {
 protected:
 	void SetUp() override {
@@ -456,6 +496,92 @@ TEST_F(MatocsservInventoryTest, PullSpaceKeepsDiscoveryOpenUntilEnd) {
 	end(server);
 	space(server);
 	EXPECT_FALSE(matocsserv_has_incomplete_chunk_registration());
+}
+
+TEST_F(MatocsservRegistrationCreditTest, GrantsInitialAndReplacementCreditsFairly) {
+	auto *first = peer();
+	auto *second = peer();
+	space(first);
+	space(second);
+
+	// Each peer receives its default four-bulk allowance, one credit per tick.
+	for (unsigned tick = 0; tick < 4; ++tick) {
+		matocsserv_pull_registration_budget_tick();
+		EXPECT_EQ(credits(first), 1U);
+		EXPECT_EQ(credits(second), 1U);
+	}
+	matocsserv_pull_registration_budget_tick();
+	EXPECT_EQ(credits(first), 0U);
+	EXPECT_EQ(credits(second), 0U);
+
+	bulk(first);
+	matocsserv_pull_registration_budget_tick();
+	EXPECT_EQ(credits(first), 1U);
+	EXPECT_EQ(credits(second), 0U);
+}
+
+TEST_F(MatocsservRegistrationCreditTest, PullEndDiscardsCreditsWhileAnotherPeerRegisters) {
+	auto *finished = peer();
+	auto *registering = peer();
+	space(finished);
+	end(finished);
+	EXPECT_TRUE(matocsserv_inventory_complete(finished));
+	ASSERT_TRUE(matocsserv_has_incomplete_chunk_registration());
+
+	// Repeated completion, later space reports and bulks cannot revive the debt.
+	end(finished);
+	space(finished);
+	bulk(finished);
+	matocsserv_pull_registration_budget_tick();
+	EXPECT_EQ(credits(finished), 0U);
+	EXPECT_EQ(credits(registering), 0U);
+
+	space(registering);
+	matocsserv_pull_registration_budget_tick();
+	EXPECT_EQ(credits(finished), 0U);
+	EXPECT_EQ(credits(registering), 1U);
+}
+
+TEST_F(MatocsservRegistrationCreditTest, PushFallbackDiscardsDeferredInitialCredits) {
+	auto *fallback = peer();
+	auto *registering = peer();
+	// Chunks before SPACE identify a push stream despite the master's START.
+	bulk(fallback);
+	space(fallback);
+	EXPECT_TRUE(matocsserv_inventory_complete(fallback));
+	ASSERT_TRUE(matocsserv_has_incomplete_chunk_registration());
+
+	space(fallback);
+	bulk(fallback);
+	space(registering);
+	matocsserv_pull_registration_budget_tick();
+	EXPECT_EQ(credits(fallback), 0U);
+	EXPECT_EQ(credits(registering), 1U);
+}
+
+TEST_F(MatocsservRegistrationCreditTest, CreditDeliveryResumesAfterDisconnectAndIdleTicks) {
+	auto *disconnected = peer();
+	space(disconnected);
+	disconnect(0);
+	ASSERT_FALSE(matocsserv_has_incomplete_chunk_registration());
+	matocsserv_pull_registration_budget_tick();
+
+	auto *finished = peer();
+	space(finished);
+	end(finished);
+	ASSERT_FALSE(matocsserv_has_incomplete_chunk_registration());
+	matocsserv_pull_registration_budget_tick();
+	EXPECT_EQ(credits(finished), 0U);
+
+	auto *fresh = peer();
+	space(fresh);
+	for (unsigned tick = 0; tick < 4; ++tick) {
+		matocsserv_pull_registration_budget_tick();
+		EXPECT_EQ(credits(fresh), 1U);
+		EXPECT_EQ(credits(finished), 0U);
+	}
+	matocsserv_pull_registration_budget_tick();
+	EXPECT_EQ(credits(fresh), 0U);
 }
 
 TEST_F(MatocsservInventoryTest, LegacySpaceRemovesOnlyTheUnqueryableInventory) {

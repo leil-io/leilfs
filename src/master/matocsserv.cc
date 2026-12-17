@@ -151,8 +151,8 @@ struct PendingDiskStateRefresh {
 // Only the small active-peer list needs separately allocated stable positions.
 static std::list<matocsserventry *> gDiskStateRefreshServers;
 
-// Number of active registrations with incomplete inventories. Updated on
-// inventory transitions so client requests can check in O(1), without a scan.
+// Number of incomplete inventories. Updated on transitions so client requests
+// and the idle registration-budget tick need no connection scan.
 static std::size_t gIncompleteChunkInventories = 0;
 
 // Subset of incomplete inventories that cannot answer chunk-location queries
@@ -273,6 +273,13 @@ struct matocsserventry {
 	// Tracks active-peer membership and enables O(1) removal on deactivation
 	// or disconnect. One handle per connection, not per pending chunk.
 	std::optional<std::list<matocsserventry *>::iterator> diskStateRefreshPosition;
+
+	// Discard queued credits and their pull-order confirmation.
+	void resetRegistrationCredits() {
+		pullRegistrationConfirmed = false;
+		pullInitialCreditsPending = 0;
+		pullCreditsOwed = 0;
+	}
 
 	static bool lessUsedAndLoaded(matocsserventry *first, matocsserventry *second) {
 		double first_load_penalty = gLoadFactorPenalty * (double)first->load_factor / 100.;
@@ -1579,10 +1586,8 @@ void matocsserv_register_host(matocsserventry *eptr, uint32_t version, uint32_t 
 	eptr->registrationChunksSeen = false;
 	eptr->chunkRegistrationComplete = false;
 	eptr->pullRegistration = false;
-	eptr->pullRegistrationConfirmed = false;
 	eptr->pullBulkSize = 0;
-	eptr->pullInitialCreditsPending = 0;
-	eptr->pullCreditsOwed = 0;
+	eptr->resetRegistrationCredits();
 	if (!gChunkOperations->requestsChunkserverIdentity()) {
 		eptr->incompleteInventory.begin(eptr->version >= kFirstVersionWithChunkLocationQuery);
 	}
@@ -2168,15 +2173,7 @@ static void matocsserv_regrant_pull_credit(matocsserventry *eptr) {
 	}
 }
 
-static void matocsserv_update_registration_metrics() {
-#ifdef HAVE_PROMETHEUS
-	std::size_t activeRegistrations = 0;
-	for (const auto &entry : matocsservList) {
-		const auto *eptr = entry.get();
-		if (eptr->pullRegistration && !eptr->chunkRegistrationComplete) {
-			++activeRegistrations;
-		}
-	}
+static void matocsserv_update_registration_metrics(std::size_t activeRegistrations) {
 	metrics::Gauge::set(metrics::Gauge::Master::CHUNK_REGISTRATION_ACTIVE,
 	                    static_cast<double>(activeRegistrations));
 	const double budgetUtilization = gChunkRegistrationChunksPerSecond == 0
@@ -2185,15 +2182,14 @@ static void matocsserv_update_registration_metrics() {
 	                                           gChunkRegistrationChunksPerSecond;
 	metrics::Gauge::set(metrics::Gauge::Master::CHUNK_REGISTRATION_BUDGET_UTILIZATION,
 	                    budgetUtilization);
-#endif
 }
 
-/// Runs every event-loop iteration and pays withheld credits in round-robin
-/// order until the current whole-bulk budget is exhausted.
+/// Pays withheld credits in round-robin order, at most one per peer per iteration.
+/// With no incomplete inventories, only budget rollover and metrics need updating.
 void matocsserv_pull_registration_budget_tick() {
 	matocsserv_refresh_registration_budget();
-	if (matocsservList.empty()) {
-		matocsserv_update_registration_metrics();
+	if (gIncompleteChunkInventories == 0 || matocsservList.empty()) {
+		matocsserv_update_registration_metrics(0);
 		return;
 	}
 
@@ -2206,8 +2202,10 @@ void matocsserv_pull_registration_budget_tick() {
 	auto current = start;
 	auto lastGranted = matocsservList.end();
 	const std::size_t serverCount = matocsservList.size();
+	std::size_t activeRegistrations = 0;
 	for (std::size_t scanned = 0; scanned < serverCount; ++scanned) {
 		auto *eptr = current->get();
+		if (eptr->pullRegistration && !eptr->chunkRegistrationComplete) { ++activeRegistrations; }
 		if (eptr->pullCreditsOwed > 0 && eptr->mode != ChunkserverConnectionMode::KILL &&
 		    matocsserv_try_grant_pull_credit(eptr)) {
 			--eptr->pullCreditsOwed;
@@ -2219,7 +2217,7 @@ void matocsserv_pull_registration_budget_tick() {
 	}
 
 	if (lastGranted != matocsservList.end()) { gRegistrationBudgetCursor = lastGranted; }
-	matocsserv_update_registration_metrics();
+	matocsserv_update_registration_metrics(activeRegistrations);
 }
 
 void matocsserv_sau_register_chunks_end(matocsserventry *eptr, const std::vector<uint8_t> &data) {
@@ -2228,9 +2226,7 @@ void matocsserv_sau_register_chunks_end(matocsserventry *eptr, const std::vector
 
 	eptr->chunkRegistrationComplete = true;
 	eptr->incompleteInventory.finish();
-	eptr->pullRegistrationConfirmed = false;
-	eptr->pullInitialCreditsPending = 0;
-	eptr->pullCreditsOwed = 0;
+	eptr->resetRegistrationCredits();
 
 	safs::log_info(
 	    "chunkserver finished master-driven chunk registration - ip: {}, port: {}, chunks: {}",
@@ -2318,9 +2314,7 @@ void matocsserv_sau_register_space(matocsserventry *eptr, const std::vector<uint
 		eptr->chunkRegistrationComplete = true;
 		eptr->incompleteInventory.finish();
 		eptr->pullRegistration = false;
-		eptr->pullRegistrationConfirmed = false;
-		eptr->pullInitialCreditsPending = 0;
-		eptr->pullCreditsOwed = 0;
+		eptr->resetRegistrationCredits();
 	} else {
 		// A pull chunkserver sends REGISTER_SPACE before waiting for its first
 		// credit. Only now can initial credits enter the shared budget queue.
@@ -2629,7 +2623,7 @@ void matocsserv_term() {
 	gChunkQueryIdsToSend.clear();
 	gOnDemandChunkQueryLimitWarningEmitted = false;
 	matocsserv_update_pending_chunk_query_gauge();
-	matocsserv_update_registration_metrics();
+	matocsserv_update_registration_metrics(0);
 }
 
 void matocsserv_read(matocsserventry *eptr) {
