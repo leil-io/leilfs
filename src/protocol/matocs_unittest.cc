@@ -211,6 +211,29 @@ TEST(MatocsCommunicationTests, ChunkLock) {
 	SAUNAFS_VERIFY_INOUT_PAIR(chunkType);
 }
 
+TEST(MatocsCommunicationTests, ReleaseUnusedChunkLock) {
+	SAUNAFS_DEFINE_INOUT_PAIR(uint64_t, chunkId, 87, 0);
+	SAUNAFS_DEFINE_INOUT_PAIR(ChunkPartType, chunkType, slice_traits::ec::ChunkPartType(2, 1, 2),
+	                          standard);
+	SAUNAFS_DEFINE_INOUT_PAIR(uint32_t, chunkVersion, 3, 0);
+	SAUNAFS_DEFINE_INOUT_PAIR(uint32_t, lockId, 0xFFFFFFF0, 0);
+
+	std::vector<uint8_t> buffer;
+	ASSERT_NO_THROW(matocs::releaseUnusedChunkLock::serialize(buffer, chunkIdIn, chunkTypeIn,
+	                                                          chunkVersionIn, lockIdIn));
+
+	verifyHeader(buffer, SAU_MATOCS_RELEASE_UNUSED_CHUNK_LOCK);
+	removeHeaderInPlace(buffer);
+	verifyVersion(buffer, matocs::releaseUnusedChunkLock::kDefault);
+	ASSERT_NO_THROW(matocs::releaseUnusedChunkLock::deserialize(buffer, chunkIdOut, chunkTypeOut,
+	                                                            chunkVersionOut, lockIdOut));
+
+	SAUNAFS_VERIFY_INOUT_PAIR(chunkId);
+	SAUNAFS_VERIFY_INOUT_PAIR(chunkType);
+	SAUNAFS_VERIFY_INOUT_PAIR(chunkVersion);
+	SAUNAFS_VERIFY_INOUT_PAIR(lockId);
+}
+
 TEST(MatocsCommunicationTests, DeleteChunk) {
 	SAUNAFS_DEFINE_INOUT_PAIR(uint64_t, chunkId, 87,  0);
 	SAUNAFS_DEFINE_INOUT_PAIR(uint32_t, chunkVersion, 52,  0);

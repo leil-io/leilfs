@@ -324,6 +324,11 @@ void chunk_got_chunklock_status(matocsserventry *ptr, uint64_t chunkId, ChunkPar
                                 uint8_t status);
 void chunk_got_writeend_status(matocsserventry *ptr, uint64_t chunkId, ChunkPartType chunkType,
                                uint8_t status);
+
+/// Handles a chunkserver's answer to the request to release a part's unused lock
+/// (UnusedChunkLockRelease in @p result).
+void chunk_got_unused_lock_release(matocsserventry *ptr, uint64_t chunkId, uint32_t chunkVersion,
+                                   ChunkPartType chunkType, uint32_t lockId, uint8_t result);
 void chunk_got_setversion_status(matocsserventry *ptr, uint64_t chunkId, ChunkPartType chunkType, uint8_t status);
 void chunk_got_truncate_status(matocsserventry *ptr, uint64_t chunkId, ChunkPartType chunkType, uint8_t status);
 void chunk_got_duptrunc_status(matocsserventry *ptr, uint64_t chunkId, ChunkPartType chunkType, uint8_t status);

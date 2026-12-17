@@ -836,7 +836,8 @@ bool MasterJobPool::releaseChunkLockEntry(uint64_t chunkId, ChunkPartType chunkT
                                           const char *callerName, std::optional<uint32_t> ownerId,
                                           std::optional<uint64_t> identity, uint32_t &lockJobId,
                                           uint32_t &listenerId,
-                                          std::vector<AddJobFunc> &pendingAddJobs) {
+                                          std::vector<AddJobFunc> &pendingAddJobs,
+                                          std::optional<uint8_t> endStatus) {
 	std::unique_lock lock(chunkToJobReplyMapMutex_);
 	auto entry = chunkToJobReplyMap_.find(ChunkWithType{chunkId, chunkType});
 	if (entry == chunkToJobReplyMap_.end()) {
@@ -872,6 +873,9 @@ bool MasterJobPool::releaseChunkLockEntry(uint64_t chunkId, ChunkPartType chunkT
 	lockJobId = entry->second.lockJobId;
 	listenerId = entry->second.listenerId;
 	pendingAddJobs = std::move(entry->second.pendingAddJobs);
+
+	// A request that finds no lock answers at once: the notice must already be queued by then
+	if (endStatus) { sendStatus(lockJobId, *endStatus, listenerId); }
 	chunkToJobReplyMap_.erase(entry);
 	return true;
 }
@@ -883,13 +887,11 @@ void MasterJobPool::endChunkLock(uint64_t chunkId, ChunkPartType chunkType, uint
 	std::vector<AddJobFunc> pendingAddJobs;
 
 	if (!releaseChunkLockEntry(chunkId, chunkType, __func__, std::nullopt, lockIdentity, lockJobId,
-	                           listenerId, pendingAddJobs)) {
+	                           listenerId, pendingAddJobs, status)) {
 		return;  // No lock job found, just return
 	}
 
 	for (const auto &addJobFunc : pendingAddJobs) { addJobFunc(); }
-
-	sendStatus(lockJobId, status, listenerId);
 }
 
 void MasterJobPool::eraseChunkLock(uint64_t chunkId, ChunkPartType chunkType, uint32_t ownerId) {
@@ -905,6 +907,55 @@ void MasterJobPool::eraseChunkLock(uint64_t chunkId, ChunkPartType chunkType, ui
 	for (const auto &addJobFunc : pendingAddJobs) { addJobFunc(); }
 
 	dropLockJob(lockJobId, listenerId);
+}
+
+UnusedChunkLockRelease MasterJobPool::releaseUnusedChunkLock(uint64_t chunkId,
+                                                             ChunkPartType chunkType,
+                                                             uint32_t ownerId,
+                                                             uint32_t requestListenerId) {
+	// A metadata server not identified yet cannot be told from another one: no lock is its own
+	if (identityMode() && ownerId == 0) { return UnusedChunkLockRelease::kBusy; }
+
+	uint32_t lockJobId = 0;
+	uint32_t listenerId = 0;
+	std::vector<AddJobFunc> pendingAddJobs;
+	bool released = false;
+	bool otherOwner = false;
+	{
+		std::lock_guard lock(chunkToJobReplyMapMutex_);
+		auto entry = chunkToJobReplyMap_.find(ChunkWithType{chunkId, chunkType});
+		if (entry != chunkToJobReplyMap_.end()) {
+			// Decided under the mutex reserveChunkLock takes: an open counted before keeps the
+			// lock, an open after finds none
+			auto &locked = entry->second;
+			otherOwner = identityMode() && locked.ownerId != ownerId;
+			if (!otherOwner) {
+				if (locked.writeInitReceived || locked.reservedOpens > 0) {
+					return UnusedChunkLockRelease::kBusy;
+				}
+				lockJobId = locked.lockJobId;
+				listenerId = locked.listenerId;
+				pendingAddJobs = std::move(locked.pendingAddJobs);
+				chunkToJobReplyMap_.erase(entry);
+				released = true;
+			}
+		}
+	}
+
+	// The asker's lock is gone, with no lock or another server's in its place. If it ended with
+	// its session, it queued its notice before it went (endChunkLock), on the listener of the
+	// connection that holds its mark, the asker's: every completion queued there goes out first,
+	// or the metadata server would take this answer for an OK end
+	if (!released) {
+		processCompletedJobs(requestListenerId);
+		return otherOwner ? UnusedChunkLockRelease::kOtherOwner : UnusedChunkLockRelease::kAbsent;
+	}
+
+	// No write end is reported. Requests wait only behind a lock in use, so none should be held
+	// here; any that are go ahead as at an unlock
+	for (const auto &addJobFunc : pendingAddJobs) { addJobFunc(); }
+	dropLockJob(lockJobId, listenerId);
+	return UnusedChunkLockRelease::kReleased;
 }
 
 void MasterJobPool::followChunkLockVersion(uint64_t chunkId, ChunkPartType chunkType,

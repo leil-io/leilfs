@@ -1737,6 +1737,46 @@ static uint8_t chunk_plan_file_change(Chunk *chunk, bool quotaExceeded,
 	return SAUNAFS_STATUS_OK;
 }
 
+/// The connection a release request for the part's lock goes to, or nullptr when none can be asked:
+/// the part is not marked, or its chunkserver is gone or does not know the request.
+static matocsserventry *chunk_part_release_target(const ChunkPart &part) {
+	if (!part.is_being_written()) { return nullptr; }
+	const auto *server = csdb_find(part.csid);
+	if (server == nullptr || server->eptr == nullptr) { return nullptr; }
+	return matocsserv_can_release_unused_chunk_lock(server->eptr) ? server->eptr : nullptr;
+}
+
+/// Asks the chunkserver of each part still marked as being written to release the part's lock if
+/// no write session uses it. A grant (the lock the metadata server gives one writer, `lockid`)
+/// can end before its client opened a part: the client left while its write start waited, or it
+/// gave up on a chunkserver and ended its write. No chunkserver notice then clears that mark.
+/// Asked only after the client's lock ended and every lock command was answered: the marks alone
+/// then keep the chunk locked, so no newer grant can exist when the answer arrives.
+static void chunk_request_release_of_unused_side_locks(const Chunk *chunk) {
+	if (chunk->lockedto != 0 || chunk->operation != Chunk::NONE) { return; }
+	for (const auto &part : chunk->parts) {
+		auto *target = chunk_part_release_target(part);
+		if (target == nullptr) { continue; }
+		matocsserv_send_release_unused_chunk_lock(target, chunk->chunkid, chunk->version, part.type,
+		                                          chunk->lockid);
+	}
+}
+
+/// Tells whether the chunk holds back a write start that presents @p lockId (0 for none). The
+/// holder of a grant that ended waits too while a part whose chunkserver can be asked (connected,
+/// 5.14.0 or later) is still marked: a release asked meanwhile can drop that part's chunkserver
+/// lock, and a renewal sends a marked part no new lock. A part on a chunkserver that is never
+/// asked keeps its lock, which the renewal's session joins.
+static bool chunk_holds_back_write_start(const Chunk *chunk, uint32_t lockId) {
+	if (!chunk->isLocked()) { return false; }
+	if (lockId == 0 || lockId != chunk->lockid) { return true; }
+
+	return chunk->lockedto == 0 &&
+	       std::any_of(chunk->parts.begin(), chunk->parts.end(), [](const ChunkPart &part) {
+		       return chunk_part_release_target(part) != nullptr;
+	       });
+}
+
 /// @brief Decides the existing chunk case of a write start: checks that the chunk can be
 /// modified with the given parameters and picks the operation, without starting it.
 /// @param currentChunkId The ID of the chunk to modify.
@@ -1769,7 +1809,9 @@ uint8_t chunk_plan_change(uint64_t currentChunkId, uint32_t lockId, bool quotaEx
 			return SAUNAFS_ERROR_WRONGLOCKID;
 		}
 	}
-	if (lockId == 0 && currentChunk->isLocked()) {
+	if (chunk_holds_back_write_start(currentChunk, lockId)) {
+		// A writer now waits: marks of an ended write may be all that holds the chunk
+		chunk_request_release_of_unused_side_locks(currentChunk);
 		plan.targetChunkId = currentChunkId;
 		return SAUNAFS_ERROR_LOCKED;
 	}
@@ -1836,6 +1878,8 @@ ChunkMutationPlan chunk_plan_truncate(uint64_t currentChunkId, uint32_t lockid, 
 
 	// Check if the chunk is locked and if the lockid matches
 	if (currentChunk->isLocked() && (lockid == 0 || lockid != currentChunk->lockid)) {
+		// A truncate now waits: marks of an ended write may be all that holds the chunk
+		chunk_request_release_of_unused_side_locks(currentChunk);
 		plan.status = SAUNAFS_ERROR_LOCKED;
 		return plan;
 	}
@@ -1853,6 +1897,15 @@ ChunkMutationPlan chunk_plan_truncate(uint64_t currentChunkId, uint32_t lockid, 
 	plan.status =
 	    chunk_plan_file_change(currentChunk, quotaExceeded, Chunk::TRUNCATE, Chunk::DUPTRUNC, plan);
 	return plan;
+}
+
+/// Applies to @p plan the lock rule of its planner: a truncate opens no write session, so only
+/// another holder's lock refuses it; every other plan follows chunk_holds_back_write_start.
+static bool chunk_lock_refuses_plan(const Chunk *chunk, const ChunkMutationPlan &plan) {
+	if (plan.operation == Chunk::TRUNCATE || plan.operation == Chunk::DUPTRUNC) {
+		return chunk->isLocked() && chunk->lockid != plan.lockId;
+	}
+	return chunk_holds_back_write_start(chunk, plan.lockId);
 }
 
 /// @brief Tells whether the registry still holds the state @p plan was made on.
@@ -1880,7 +1933,7 @@ bool chunk_mutation_plan_current(const ChunkMutationPlan &plan) {
 	// invalidate the plan; version, lock and operation state still must match.
 	Chunk *chunk = chunk_find(plan.chunkId);
 	if (chunk == nullptr || chunk->version != plan.chunkVersion || !chunk->isWritable() ||
-	    (chunk->isLocked() && chunk->lockid != plan.lockId) ||
+	    chunk_lock_refuses_plan(chunk, plan) ||
 	    (!createsTarget && chunk->operation != Chunk::NONE)) {
 		return false;
 	}
@@ -2262,7 +2315,13 @@ int chunk_replace_part_locations(uint64_t chunkid, uint32_t version, uint32_t lo
                                  bool needVersionIncrease) {
 	auto *chunk = chunk_find(chunkid);
 	if (chunk == nullptr) { return SAUNAFS_ERROR_NOCHUNK; }
-	if (chunk->isLocked()) { return SAUNAFS_ERROR_LOCKED; }
+
+	// A KV backend's write start loads the stored parts here before chunk_plan_change sees the
+	// chunk, so this refusal is the one its writer waiting on an ended grant's marks gets: ask too
+	if (chunk->isLocked()) {
+		chunk_request_release_of_unused_side_locks(chunk);
+		return SAUNAFS_ERROR_LOCKED;
+	}
 	if (chunk->operation != Chunk::NONE) { return SAUNAFS_ERROR_CHUNKBUSY; }
 	if (version == 0 || parts.size() > maxParts) { return SAUNAFS_ERROR_EINVAL; }
 
@@ -2779,6 +2838,42 @@ void chunk_got_writeend_status(matocsserventry *ptr, uint64_t chunkId, ChunkPart
 	if (chunk == nullptr) { return; }
 
 	chunk_write_end_status(chunk, chunkType, status, ptr);
+}
+
+void chunk_got_unused_lock_release(matocsserventry *ptr, uint64_t chunkId, uint32_t chunkVersion,
+                                   ChunkPartType chunkType, uint32_t lockId, uint8_t result) {
+	// Only an answer about the current grant, in the state its request was sent in (the client's
+	// lock ended, no lock command waits), counts: anything else is about a grant or a version that
+	// is gone, or about a part whose mark already cleared or was set again since
+	Chunk *chunk = chunk_find(chunkId);
+	if (chunk == nullptr || chunk->lockid != lockId || chunk->version != chunkVersion ||
+	    chunk->lockedto != 0 || chunk->operation != Chunk::NONE) {
+		return;
+	}
+	const auto serverId = matocsserv_get_csdb(ptr)->csid;
+	auto part = std::find_if(chunk->parts.begin(), chunk->parts.end(), [&](const ChunkPart &held) {
+		return held.csid == serverId && held.type == chunkType && held.is_being_written();
+	});
+	if (part == chunk->parts.end()) { return; }
+
+	switch (static_cast<UnusedChunkLockRelease>(result)) {
+	case UnusedChunkLockRelease::kReleased:
+	case UnusedChunkLockRelease::kAbsent:
+		// No session holds the lock: the write ended for this part, as an OK write end notice
+		// says, and through the same backend call
+		gChunkOperations->gotWriteEndStatus(ptr, chunkId, chunkType, SAUNAFS_STATUS_OK);
+		break;
+	case UnusedChunkLockRelease::kOtherOwner:
+		// Another metadata server's write holds the part: only this server's mark goes, and the
+		// shared chunk records decide the next write; a version increase this server owes still
+		// starts once no part is marked
+		chunk_write_end_status(chunk, chunkType, SAUNAFS_STATUS_OK, ptr);
+		break;
+	case UnusedChunkLockRelease::kBusy:
+	default:
+		// A session holds the lock: its own write end clears the mark
+		break;
+	}
 }
 
 void chunk_got_setversion_status(matocsserventry *ptr, uint64_t chunkId, ChunkPartType chunkType, uint8_t status) {
@@ -3437,6 +3532,9 @@ void ChunkWorker::doChunkJobs(Chunk *c, uint16_t serverCount) {
 	// Useful e.g. if definitions of goals did change.
 	chunk_handle_disconnected_copies(c);
 	c->updateStats();
+
+	// Repair and reclaim skip a locked chunk, and no writer may come to ask: the pass asks
+	chunk_request_release_of_unused_side_locks(c);
 
 	// Skip maintenance planning and commands after completing required bookkeeping.
 	if (!gChunkMaintenanceEnabled || (commandSink_ == nullptr && gChunkOperations &&

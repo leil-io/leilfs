@@ -26,6 +26,7 @@
 #include <future>
 #include <latch>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -630,6 +631,186 @@ TEST(ChunkLockOwnershipTest, OnlyTheInstallingServerUnlocks) {
 	EXPECT_FALSE(pool.isListenerIdle(0));
 	pool.eraseChunkLock(kLockedChunk, chunkType, kServerA);
 	EXPECT_TRUE(pool.isListenerIdle(0));
+}
+
+// A client whose grant ended before it opened the part never opens it: its metadata server asks for
+// the lock's release, which happens only if no session joined the lock or is opening it.
+TEST(ChunkLockOwnershipTest, AnUnusedLockIsReleasedAndALaterOpenFindsNoLock) {
+	MasterJobPool pool("lock-unused", 1, 10);
+	ASSERT_GE(pool.allocateListener(0), 0);
+	pool.enableIdentityMode();
+	const auto chunkType = slice_traits::ec::ChunkPartType(2, 1, 0);
+
+	ASSERT_EQ(pool.startChunkLock({}, nullptr, kLockedChunk, chunkType, kServerA, 3, 0),
+	          MasterJobPool::LockStart::kInstalled);
+	EXPECT_EQ(pool.releaseUnusedChunkLock(kLockedChunk, chunkType, kServerA, 0),
+	          UnusedChunkLockRelease::kReleased);
+	EXPECT_TRUE(pool.isListenerIdle(0));
+
+	// The late open of the client that left joins nothing, as after any lock's end.
+	EXPECT_EQ(pool.reserveChunkLock(kLockedChunk, chunkType, 3), 0U);
+	EXPECT_EQ(pool.releaseUnusedChunkLock(kLockedChunk, chunkType, kServerA, 0),
+	          UnusedChunkLockRelease::kAbsent);
+}
+
+// Acknowledged data may still be flushing under a lock a session holds: such a lock stays until
+// the session's own end, which removes it.
+TEST(ChunkLockOwnershipTest, ALockAnOpenOrASessionHoldsIsNotReleased) {
+	MasterJobPool pool("lock-busy", 1, 10);
+	ASSERT_GE(pool.allocateListener(0), 0);
+	pool.enableIdentityMode();
+	const auto chunkType = slice_traits::ec::ChunkPartType(2, 1, 0);
+	ASSERT_EQ(pool.startChunkLock({}, nullptr, kLockedChunk, chunkType, kServerA, 3, 0),
+	          MasterJobPool::LockStart::kInstalled);
+
+	// An open counted at write init, before its disk open ran.
+	const uint64_t reserved = pool.reserveChunkLock(kLockedChunk, chunkType, 3);
+	ASSERT_NE(reserved, 0U);
+	EXPECT_EQ(pool.releaseUnusedChunkLock(kLockedChunk, chunkType, kServerA, 0),
+	          UnusedChunkLockRelease::kBusy);
+
+	// Once the open joined the lock and dropped its reservation, the session alone keeps it.
+	ASSERT_EQ(pool.enforceChunkLock(kLockedChunk, chunkType, 3), reserved);
+	pool.releaseChunkLockReservation(kLockedChunk, chunkType, reserved);
+	EXPECT_EQ(pool.releaseUnusedChunkLock(kLockedChunk, chunkType, kServerA, 0),
+	          UnusedChunkLockRelease::kBusy);
+
+	pool.endChunkLock(kLockedChunk, chunkType, SAUNAFS_STATUS_OK, reserved);
+	EXPECT_EQ(pool.releaseUnusedChunkLock(kLockedChunk, chunkType, kServerA, 0),
+	          UnusedChunkLockRelease::kAbsent);
+}
+
+// With several metadata servers a lock names the one that installed it, and only that one can ask
+// for its release.
+TEST(ChunkLockOwnershipTest, AnotherServersLockIsNotReleased) {
+	MasterJobPool pool("lock-other-owner", 1, 10);
+	ASSERT_GE(pool.allocateListener(0), 0);
+	pool.enableIdentityMode();
+	const auto chunkType = slice_traits::ec::ChunkPartType(2, 1, 0);
+
+	ASSERT_EQ(pool.startChunkLock({}, nullptr, kLockedChunk, chunkType, kServerB, 4, 0),
+	          MasterJobPool::LockStart::kInstalled);
+	EXPECT_EQ(pool.releaseUnusedChunkLock(kLockedChunk, chunkType, kServerA, 0),
+	          UnusedChunkLockRelease::kOtherOwner);
+	EXPECT_NE(pool.reserveChunkLock(kLockedChunk, chunkType, 4), 0U);
+}
+
+// Without identity mode (one metadata server, as with Master) a lock keeps the version it was taken
+// at while the part's version moves, and a session joins it anyway: the lock is judged by its use,
+// never by its version.
+TEST(ChunkLockOwnershipTest, WithoutIdentityModeALockAtAnOlderVersionIsJudgedByItsUse) {
+	MasterJobPool pool("lock-legacy-unused", 1, 10);
+	ASSERT_GE(pool.allocateListener(0), 0);
+	const auto chunkType = slice_traits::ec::ChunkPartType(2, 1, 0);
+
+	ASSERT_EQ(pool.startChunkLock({}, nullptr, kLockedChunk, chunkType, 0, 0, 0),
+	          MasterJobPool::LockStart::kInstalled);
+	const uint64_t joined = pool.enforceChunkLock(kLockedChunk, chunkType, 4);
+	ASSERT_NE(joined, 0U);
+	EXPECT_EQ(pool.releaseUnusedChunkLock(kLockedChunk, chunkType, 0, 0),
+	          UnusedChunkLockRelease::kBusy);
+	pool.endChunkLock(kLockedChunk, chunkType, SAUNAFS_STATUS_OK, joined);
+	EXPECT_EQ(pool.releaseUnusedChunkLock(kLockedChunk, chunkType, 0, 0),
+	          UnusedChunkLockRelease::kAbsent);
+
+	// A lock no session joined goes, whatever its version
+	ASSERT_EQ(pool.startChunkLock({}, nullptr, kLockedChunk, chunkType, 0, 0, 0),
+	          MasterJobPool::LockStart::kInstalled);
+	EXPECT_EQ(pool.releaseUnusedChunkLock(kLockedChunk, chunkType, 0, 0),
+	          UnusedChunkLockRelease::kReleased);
+}
+
+// The metadata server takes an Absent answer for an OK write end, so the notice of a lock that just
+// ended with its session, a failed one included, must reach it before that answer does.
+TEST(ChunkLockOwnershipTest, AnAbsentAnswerComesAfterTheNoticeOfTheSessionThatEndedTheLock) {
+	MasterJobPool pool("lock-notice-first", 1, 10);
+	ASSERT_GE(pool.allocateListener(0), 0);
+	const auto chunkType = slice_traits::ec::ChunkPartType(2, 1, 0);
+	std::optional<uint8_t> notice;
+	ASSERT_EQ(pool.startChunkLock([&notice](uint8_t status, void *) { notice = status; }, nullptr,
+	                              kLockedChunk, chunkType, 0, 0, 0),
+	          MasterJobPool::LockStart::kInstalled);
+	const uint64_t joined = pool.enforceChunkLock(kLockedChunk, chunkType, 0);
+	ASSERT_NE(joined, 0U);
+
+	// The session's flush failed; its notice waits in the connection's queue.
+	pool.endChunkLock(kLockedChunk, chunkType, SAUNAFS_ERROR_IO, joined);
+	ASSERT_FALSE(notice.has_value());
+
+	EXPECT_EQ(pool.releaseUnusedChunkLock(kLockedChunk, chunkType, 0, 0),
+	          UnusedChunkLockRelease::kAbsent);
+	EXPECT_EQ(notice, SAUNAFS_ERROR_IO);
+}
+
+// Server A's write session failed, so A's notice waits on A's connection; server B then locked the
+// part. A's release request finds B's lock: that answer comes after A's notice, or A would take it
+// for an OK end of the failed write.
+TEST(ChunkLockOwnershipTest, AnotherServersLockIsAnsweredAfterTheAskersPendingNotice) {
+	MasterJobPool pool("lock-other-owner-notice", 1, 10);
+	ASSERT_GE(pool.allocateListener(0), 0);
+	ASSERT_GE(pool.allocateListener(1), 0);
+	pool.enableIdentityMode();
+	const auto chunkType = slice_traits::ec::ChunkPartType(2, 1, 0);
+	std::optional<uint8_t> noticeOfA;
+	ASSERT_EQ(pool.startChunkLock([&noticeOfA](uint8_t status, void *) { noticeOfA = status; },
+	                              nullptr, kLockedChunk, chunkType, kServerA, 3, 0),
+	          MasterJobPool::LockStart::kInstalled);
+	const uint64_t joined = pool.enforceChunkLock(kLockedChunk, chunkType, 3);
+	ASSERT_NE(joined, 0U);
+
+	// A's session failed; then B locked the part.
+	pool.endChunkLock(kLockedChunk, chunkType, SAUNAFS_ERROR_IO, joined);
+	ASSERT_FALSE(noticeOfA.has_value());
+	ASSERT_EQ(pool.startChunkLock({}, nullptr, kLockedChunk, chunkType, kServerB, 4, 1),
+	          MasterJobPool::LockStart::kInstalled);
+
+	EXPECT_EQ(pool.releaseUnusedChunkLock(kLockedChunk, chunkType, kServerA, 0),
+	          UnusedChunkLockRelease::kOtherOwner);
+	EXPECT_EQ(noticeOfA, SAUNAFS_ERROR_IO);
+	EXPECT_NE(pool.reserveChunkLock(kLockedChunk, chunkType, 4), 0U);
+}
+
+// A lock whose connection closed moves to the stable listener, whose callback handles its notice on
+// the chunkserver. Draining the old listener before an Absent answer loses nothing: the failed end
+// still reaches the stable listener's callback.
+TEST(ChunkLockOwnershipTest, ADetachedLockKeepsItsNoticeWhenItsOldListenerIsDrained) {
+	MasterJobPool pool("lock-detached-notice", 1, 10);
+	ASSERT_GE(pool.allocateListener(0), 0);
+	ASSERT_GE(pool.allocateListener(1), 0);
+	const auto chunkType = slice_traits::ec::ChunkPartType(2, 1, 0);
+	std::optional<uint8_t> notice;
+	ASSERT_EQ(pool.startChunkLock({}, nullptr, kLockedChunk, chunkType, 0, 0, 1),
+	          MasterJobPool::LockStart::kInstalled);
+	const uint64_t joined = pool.enforceChunkLock(kLockedChunk, chunkType, 0);
+	ASSERT_NE(joined, 0U);
+	pool.detachLockJobs(
+	    [&notice](ChunkWithType, uint32_t) {
+		    return [&notice](uint8_t status, void *) { notice = status; };
+	    },
+	    1, 0);
+
+	pool.endChunkLock(kLockedChunk, chunkType, SAUNAFS_ERROR_IO, joined);
+	EXPECT_EQ(pool.releaseUnusedChunkLock(kLockedChunk, chunkType, 0, 1),
+	          UnusedChunkLockRelease::kAbsent);
+	EXPECT_FALSE(notice.has_value());
+
+	pool.processCompletedJobs(0);
+	EXPECT_EQ(notice, SAUNAFS_ERROR_IO);
+}
+
+// Until a connection learns which metadata server it reached, a request on it cannot be told from
+// another server's: no lock is released for it.
+TEST(ChunkLockOwnershipTest, AMetadataServerNotIdentifiedYetReleasesNoLock) {
+	MasterJobPool pool("lock-unidentified", 1, 10);
+	ASSERT_GE(pool.allocateListener(0), 0);
+	pool.enableIdentityMode();
+	const auto chunkType = slice_traits::ec::ChunkPartType(2, 1, 0);
+	ASSERT_EQ(pool.startChunkLock({}, nullptr, kLockedChunk, chunkType, kServerA, 3, 0),
+	          MasterJobPool::LockStart::kInstalled);
+
+	EXPECT_EQ(pool.releaseUnusedChunkLock(kLockedChunk, chunkType, 0, 0),
+	          UnusedChunkLockRelease::kBusy);
+	EXPECT_NE(pool.reserveChunkLock(kLockedChunk, chunkType, 3), 0U);
 }
 
 TEST(ChunkLockOwnershipTest, LockFollowsOnlyItsOwnersVersionChange) {

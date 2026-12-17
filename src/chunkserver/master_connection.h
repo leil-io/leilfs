@@ -185,6 +185,10 @@ public:
 
 	void unlockChunk(const std::vector<uint8_t> &data);
 
+	/// Answers whether the part's lock was released because no write session used it
+	/// (MasterJobPool::releaseUnusedChunkLock).
+	void releaseUnusedChunkLock(const std::vector<uint8_t> &data);
+
 	void duplicateChunk(const std::vector<uint8_t> &data);
 
 	void duplicateAndLockChunk(const std::vector<uint8_t> &data);

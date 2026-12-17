@@ -739,6 +739,9 @@ void MasterConn::gotPacket(PacketHeader header, const MessageBuffer &message) tr
 	case SAU_MATOCS_UNLOCK_CHUNK:
 		unlockChunk(message);
 		break;
+	case SAU_MATOCS_RELEASE_UNUSED_CHUNK_LOCK:
+		releaseUnusedChunkLock(message);
+		break;
 	case SAU_MATOCS_DUPLICATE_CHUNK:
 		duplicateChunk(message);
 		break;
@@ -1006,6 +1009,25 @@ void MasterConn::unlockChunk(const std::vector<uint8_t> &data) {
 	} else {
 		safs::log_err("MasterConn::{}: jobPool is null.", __func__);
 	}
+}
+
+void MasterConn::releaseUnusedChunkLock(const std::vector<uint8_t> &data) {
+	uint64_t chunkId = 0;
+	ChunkPartType chunkType = slice_traits::standard::ChunkPartType();
+	uint32_t chunkVersion = 0;
+	uint32_t lockId = 0;
+	matocs::releaseUnusedChunkLock::deserialize(data, chunkId, chunkType, chunkVersion, lockId);
+	if (!jobPool_) {
+		safs::log_err("MasterConn::{}: jobPool is null.", __func__);
+		return;
+	}
+
+	// Decided in arrival order, as the lock commands are: a request sent before a newer grant's
+	// lock command is answered before that command installs anything
+	const auto result =
+	    jobPool_->releaseUnusedChunkLock(chunkId, chunkType, metadataServerId(), listenerId_);
+	createAttachedPacket(cstoma::releaseUnusedChunkLock::build(
+	    chunkId, chunkType, chunkVersion, lockId, static_cast<uint8_t>(result)));
 }
 
 void MasterConn::duplicateChunk(const std::vector<uint8_t> &data) {

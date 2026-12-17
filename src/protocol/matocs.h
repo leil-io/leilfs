@@ -134,6 +134,12 @@ SAUNAFS_DEFINE_PACKET_SERIALIZATION(
 	uint64_t,  chunkId,
 	ChunkPartType, chunkType)
 
+SAUNAFS_DEFINE_PACKET_VERSION(matocs, releaseUnusedChunkLock, kDefault, 0)
+SAUNAFS_DEFINE_PACKET_SERIALIZATION(matocs, releaseUnusedChunkLock,
+                                    SAU_MATOCS_RELEASE_UNUSED_CHUNK_LOCK, kDefault, uint64_t,
+                                    chunkId, ChunkPartType, chunkType, uint32_t, chunkVersion,
+                                    uint32_t, lockId)
+
 SAUNAFS_DEFINE_PACKET_VERSION(matocs, deleteChunk, kStandardAndXorChunks, 0)
 SAUNAFS_DEFINE_PACKET_VERSION(matocs, deleteChunk, kECChunks, 1)
 SAUNAFS_DEFINE_PACKET_SERIALIZATION(

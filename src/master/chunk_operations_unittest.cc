@@ -114,11 +114,10 @@ protected:
 	}
 
 	// A fresh connection at the server's address, as a chunkserver reconnecting gets one.
-	void connect(size_t index) {
+	void connect(size_t index, uint32_t version = kFirstVersionWithChunkserverSideChunkLock) {
 		matocsserv_test_connection_free(connections[index]);
-		connections[index] =
-		    matocsserv_test_connection(&servers[index], 0x7f000001 + static_cast<uint32_t>(index),
-		                               9422, kFirstVersionWithChunkserverSideChunkLock);
+		connections[index] = matocsserv_test_connection(
+		    &servers[index], 0x7f000001 + static_cast<uint32_t>(index), 9422, version);
 	}
 
 	std::array<csdbentry, 3> servers;
@@ -137,6 +136,18 @@ protected:
 	}
 };
 
+/// Master's backend, counting the write ends that reach it.
+class WriteEndCountingBackend : public ChunkOperationsInMemory {
+public:
+	void gotWriteEndStatus(matocsserventry *ptr, uint64_t chunkId, ChunkPartType chunkType,
+	                       uint8_t status) override {
+		++writeEnds;
+		ChunkOperationsInMemory::gotWriteEndStatus(ptr, chunkId, chunkType, status);
+	}
+
+	unsigned writeEnds = 0;  ///< Write ends delivered through the backend.
+};
+
 class ChunkserverSideLockPlanTest : public ChunkMutationPlanTest {
 protected:
 	void SetUp() override {
@@ -145,13 +156,27 @@ protected:
 		ASSERT_EQ(cfg_load(configPath.c_str(), 0), 0);
 		ASSERT_TRUE(cfg_isdefined("USE_CHUNKSERVER_SIDE_CHUNK_LOCK"));
 		ChunkMutationPlanTest::SetUp();
+
+		previousOperations = std::move(gChunkOperations);
+		auto owned = std::make_unique<WriteEndCountingBackend>();
+		backend = owned.get();
+		gChunkOperations = std::move(owned);
 	}
 	void TearDown() override {
 		ChunkMutationPlanTest::TearDown();
+		gChunkOperations = std::move(previousOperations);
 		cfg_term();
 		std::remove(configPath.c_str());
 	}
+
+	/// Packets of @p type queued for chunkserver @p index.
+	size_t queued(size_t index, uint32_t type) {
+		return matocsserv_test_queued_packets(servers[index].eptr, type);
+	}
+
 	const std::string configPath = ::testing::TempDir() + "chunkserver_side_lock.cfg";
+	std::unique_ptr<IChunkOperations> previousOperations;
+	WriteEndCountingBackend *backend = nullptr;
 };
 
 }  // namespace
@@ -786,6 +811,268 @@ TEST_F(ChunkserverSideLockPlanTest, APartStillBeingWrittenKeepsTheChunkAfterItsU
 
 	chunk_got_writeend_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
 	EXPECT_FALSE(sweepKeeps(17));
+}
+
+// The grant of these tests: install() leaves the chunk at version 3, and the write start presents
+// lock id 77.
+constexpr uint32_t kGrantVersion = 3;
+constexpr uint32_t kGrantLock = 77;
+constexpr uint32_t kRelease = SAU_MATOCS_RELEASE_UNUSED_CHUNK_LOCK;
+
+/// Chunk 17 granted to a writer: its lock commands are sent and its parts marked.
+void grantTheWriter() {
+	const auto grant = chunk_plan_modify(17, kGrantLock, 1, false, 0);
+	ASSERT_EQ(grant.status, SAUNAFS_STATUS_OK);
+	uint8_t operation = 255;
+	ASSERT_TRUE(chunk_apply_mutation_plan(grant, operation));
+}
+
+// A client whose grant ended before it opened its part (it left while its write start waited, or
+// it gave up on the chunkserver) sends that chunkserver nothing, so no write end comes and the
+// part's mark would lock the chunk until a restart. A writer that waits asks the chunkserver; its
+// answer that nobody used the lock ends the write for that part.
+TEST_F(ChunkserverSideLockPlanTest, AWaitingWriterAsksForTheUnusedLockOfAnEndedGrant) {
+	connect(0, kFirstVersionWithUnusedChunkLockRelease);
+	install({{&servers[0], {}}});
+	grantTheWriter();
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+
+	// While the grant lasts a new writer waits, and nothing is asked.
+	EXPECT_EQ(chunk_plan_modify(17, 0, 1, false, 0).status, SAUNAFS_ERROR_LOCKED);
+	EXPECT_EQ(queued(0, kRelease), 0U);
+
+	// The grant ended without the chunkserver's write end: the waiting writer asks.
+	ASSERT_EQ(chunk_unlock(17), SAUNAFS_STATUS_OK);
+	EXPECT_EQ(chunk_plan_modify(17, 0, 1, false, 0).status, SAUNAFS_ERROR_LOCKED);
+	EXPECT_EQ(queued(0, kRelease), 1U);
+
+	chunk_got_unused_lock_release(servers[0].eptr, 17, kGrantVersion, {}, kGrantLock,
+	                              static_cast<uint8_t>(UnusedChunkLockRelease::kReleased));
+	EXPECT_EQ(chunk_plan_modify(17, 0, 1, false, 0).status, SAUNAFS_STATUS_OK);
+}
+
+// A truncate that waits on the marks of an ended grant asks, as a waiting writer does.
+TEST_F(ChunkserverSideLockPlanTest, AWaitingTruncateAsksForTheUnusedLockOfAnEndedGrant) {
+	connect(0, kFirstVersionWithUnusedChunkLockRelease);
+	install({{&servers[0], {}}});
+	grantTheWriter();
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	ASSERT_EQ(chunk_unlock(17), SAUNAFS_STATUS_OK);
+
+	EXPECT_EQ(chunk_plan_truncate(17, 0, 1000, 1, false, false).status, SAUNAFS_ERROR_LOCKED);
+	EXPECT_EQ(queued(0, kRelease), 1U);
+}
+
+// A key-value backend loads the stored parts into the cached chunk before it plans a write start,
+// and the marks refuse that load first: the refused load asks, as a waiting writer does.
+TEST_F(ChunkserverSideLockPlanTest, ARefusedLoadOfTheStoredPartsAsksForTheUnusedLock) {
+	connect(0, kFirstVersionWithUnusedChunkLockRelease);
+	install({{&servers[0], {}}});
+	grantTheWriter();
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	ASSERT_EQ(chunk_unlock(17), SAUNAFS_STATUS_OK);
+
+	EXPECT_EQ(chunk_replace_part_locations(17, kGrantVersion, kGrantLock, 0, {{&servers[0], {}}},
+	                                       255, {}, false),
+	          SAUNAFS_ERROR_LOCKED);
+	EXPECT_EQ(queued(0, kRelease), 1U);
+}
+
+// Until its lock command is answered the chunkserver may not hold the lock yet, so an answer
+// could not tell an unused lock from one still to come: nothing is asked before.
+TEST_F(ChunkserverSideLockPlanTest, NothingIsAskedWhileALockCommandAwaitsItsAnswer) {
+	connect(0, kFirstVersionWithUnusedChunkLockRelease);
+	install({{&servers[0], {}}});
+	grantTheWriter();
+	ASSERT_EQ(chunk_unlock(17), SAUNAFS_STATUS_OK);
+
+	EXPECT_EQ(chunk_replace_part_locations(17, kGrantVersion, kGrantLock, 0, {{&servers[0], {}}},
+	                                       255, {}, false),
+	          SAUNAFS_ERROR_LOCKED);
+	EXPECT_EQ(queued(0, kRelease), 0U);
+
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	EXPECT_EQ(chunk_replace_part_locations(17, kGrantVersion, kGrantLock, 0, {{&servers[0], {}}},
+	                                       255, {}, false),
+	          SAUNAFS_ERROR_LOCKED);
+	EXPECT_EQ(queued(0, kRelease), 1U);
+}
+
+// The mark protects acknowledged data still flushing under a session's lock: only the answer about
+// the ended grant, at its version, that no session holds the lock clears it.
+TEST_F(ChunkserverSideLockPlanTest, OnlyAnAnswerThatNoSessionHoldsTheEndedGrantsLockClearsItsMark) {
+	install({{&servers[0], {}}});
+	grantTheWriter();
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	const auto released = static_cast<uint8_t>(UnusedChunkLockRelease::kReleased);
+
+	// Before the grant ended, the answer is about a write that may still open the part.
+	chunk_got_unused_lock_release(servers[0].eptr, 17, kGrantVersion, {}, kGrantLock, released);
+	ASSERT_EQ(chunk_unlock(17), SAUNAFS_STATUS_OK);
+	EXPECT_EQ(chunk_plan_modify(17, 0, 1, false, 0).status, SAUNAFS_ERROR_LOCKED);
+
+	// Answers about another grant or another version.
+	chunk_got_unused_lock_release(servers[0].eptr, 17, kGrantVersion, {}, kGrantLock - 1, released);
+	chunk_got_unused_lock_release(servers[0].eptr, 17, kGrantVersion - 1, {}, kGrantLock, released);
+	EXPECT_EQ(chunk_plan_modify(17, 0, 1, false, 0).status, SAUNAFS_ERROR_LOCKED);
+
+	// A session holds the lock: the mark stays until the session's own write end.
+	chunk_got_unused_lock_release(servers[0].eptr, 17, kGrantVersion, {}, kGrantLock,
+	                              static_cast<uint8_t>(UnusedChunkLockRelease::kBusy));
+	EXPECT_EQ(chunk_plan_modify(17, 0, 1, false, 0).status, SAUNAFS_ERROR_LOCKED);
+	chunk_got_writeend_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	EXPECT_EQ(chunk_plan_modify(17, 0, 1, false, 0).status, SAUNAFS_STATUS_OK);
+}
+
+// A lock that ended with its session leaves nothing to release: the answer ends the write for that
+// part as the session's own notice would, through the same backend call.
+TEST_F(ChunkserverSideLockPlanTest, AnAbsentLockEndsTheWriteForItsPart) {
+	install({{&servers[0], {}}});
+	grantTheWriter();
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	ASSERT_EQ(chunk_unlock(17), SAUNAFS_STATUS_OK);
+
+	chunk_got_unused_lock_release(servers[0].eptr, 17, kGrantVersion, {}, kGrantLock,
+	                              static_cast<uint8_t>(UnusedChunkLockRelease::kAbsent));
+	EXPECT_EQ(backend->writeEnds, 1U);
+	EXPECT_EQ(chunk_plan_modify(17, 0, 1, false, 0).status, SAUNAFS_STATUS_OK);
+}
+
+// Another metadata server's write holds the part of chunkserver 0: this metadata server drops only
+// its own mark there, and chunkserver 1's part keeps its mark until its notice.
+TEST_F(ChunkserverSideLockPlanTest, AnotherServersLockDropsOnlyThisServersMark) {
+	install({{&servers[0], {}}, {&servers[1], {}}});
+	grantTheWriter();
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	chunk_got_chunklock_status(servers[1].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	ASSERT_EQ(chunk_unlock(17), SAUNAFS_STATUS_OK);
+
+	chunk_got_unused_lock_release(servers[0].eptr, 17, kGrantVersion, {}, kGrantLock,
+	                              static_cast<uint8_t>(UnusedChunkLockRelease::kOtherOwner));
+	EXPECT_EQ(chunk_plan_modify(17, 0, 1, false, 0).status, SAUNAFS_ERROR_LOCKED);
+	chunk_got_writeend_status(servers[1].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	EXPECT_EQ(chunk_plan_modify(17, 0, 1, false, 0).status, SAUNAFS_STATUS_OK);
+}
+
+/// The test filesystem, without the metadata a version increase logs to.
+class VersionIncreaseFilesystem : public CacheTestFilesystemOperations {
+public:
+	void increaseChunkVersion(const FilesystemOperationContext &, uint64_t) override {}
+};
+
+// A failed write on one part owes the chunk a version increase, which starts once no part is
+// marked; dropping the last mark for another metadata server's lock starts it too.
+TEST_F(ChunkserverSideLockPlanTest, AnotherServersLockStillStartsAnOwedVersionIncrease) {
+	gFSOperations = std::make_unique<VersionIncreaseFilesystem>();
+	install({{&servers[0], {}}, {&servers[1], {}}});
+	grantTheWriter();
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	chunk_got_chunklock_status(servers[1].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	ASSERT_EQ(chunk_unlock(17), SAUNAFS_STATUS_OK);
+	chunk_got_writeend_status(servers[1].eptr, 17, {}, SAUNAFS_ERROR_IO);
+	const auto versionChanges = [this] {
+		return queued(0, SAU_MATOCS_SET_VERSION) + queued(0, SAU_MATOCS_SET_VERSION_AND_LOCK);
+	};
+	const size_t before = versionChanges();
+
+	chunk_got_unused_lock_release(servers[0].eptr, 17, kGrantVersion, {}, kGrantLock,
+	                              static_cast<uint8_t>(UnusedChunkLockRelease::kOtherOwner));
+	EXPECT_EQ(versionChanges(), before + 1);
+}
+
+// An older chunkserver drops its connection on a command it does not know: it is never asked.
+TEST_F(ChunkserverSideLockPlanTest, AChunkserverTooOldForTheRequestIsNotAsked) {
+	connect(0, saunafsVersion(5, 13, 0));
+	install({{&servers[0], {}}});
+	grantTheWriter();
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	ASSERT_EQ(chunk_unlock(17), SAUNAFS_STATUS_OK);
+
+	EXPECT_EQ(chunk_plan_modify(17, 0, 1, false, 0).status, SAUNAFS_ERROR_LOCKED);
+	EXPECT_EQ(queued(0, kRelease), 0U);
+}
+
+// A client keeps its lock id when a request to the metadata server fails on I/O, and retries with
+// it. Once its grant ended, a release asked meanwhile can drop a marked part's chunkserver lock,
+// and a renewal sends a marked part no new lock: the retry waits as any writer does, and renews
+// with a new chunkserver lock once the mark is cleared.
+TEST_F(ChunkserverSideLockPlanTest, AnEndedGrantRenewsOnlyAfterItsMarksAreCleared) {
+	connect(0, kFirstVersionWithUnusedChunkLockRelease);
+	install({{&servers[0], {}}});
+	grantTheWriter();
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	ASSERT_EQ(chunk_unlock(17), SAUNAFS_STATUS_OK);
+
+	// The retry under the ended grant waits for this chunk and asks.
+	const auto refused = chunk_plan_modify(17, kGrantLock, 1, false, 0);
+	EXPECT_EQ(refused.status, SAUNAFS_ERROR_LOCKED);
+	EXPECT_EQ(refused.targetChunkId, 17U);
+	EXPECT_EQ(queued(0, kRelease), 1U);
+
+	// Once the lock is released, the same lock id renews and locks the part again.
+	chunk_got_unused_lock_release(servers[0].eptr, 17, kGrantVersion, {}, kGrantLock,
+	                              static_cast<uint8_t>(UnusedChunkLockRelease::kReleased));
+	const auto renewal = chunk_plan_modify(17, kGrantLock, 1, false, 0);
+	ASSERT_EQ(renewal.status, SAUNAFS_STATUS_OK);
+	uint8_t operation = 255;
+	ASSERT_TRUE(chunk_apply_mutation_plan(renewal, operation));
+	EXPECT_EQ(queued(0, SAU_MATOCS_LOCK_CHUNK), 2U);
+}
+
+// No release reaches an older chunkserver, so its lock stays: the retry under the ended grant
+// renews at once, and its session joins that lock, as before.
+TEST_F(ChunkserverSideLockPlanTest, AnEndedGrantOnAChunkserverNeverAskedRenewsAtOnce) {
+	connect(0, saunafsVersion(5, 13, 0));
+	install({{&servers[0], {}}});
+	grantTheWriter();
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	ASSERT_EQ(chunk_unlock(17), SAUNAFS_STATUS_OK);
+
+	EXPECT_EQ(chunk_plan_modify(17, kGrantLock, 1, false, 0).status, SAUNAFS_STATUS_OK);
+	EXPECT_EQ(queued(0, kRelease), 0U);
+}
+
+// A truncate under the chunk's lock id keeps its own rule: planned under an ended grant with the
+// part still marked, it applies, as before.
+TEST_F(ChunkserverSideLockPlanTest, ATruncateUnderAnEndedGrantKeepsItsOwnLockRule) {
+	connect(0, kFirstVersionWithUnusedChunkLockRelease);
+	install({{&servers[0], {}}});
+	grantTheWriter();
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	ASSERT_EQ(chunk_unlock(17), SAUNAFS_STATUS_OK);
+
+	const auto truncatePlan = chunk_plan_truncate(17, kGrantLock, 1000, 1, false, false);
+	ASSERT_EQ(truncatePlan.status, SAUNAFS_STATUS_OK);
+	EXPECT_TRUE(chunk_mutation_plan_current(truncatePlan));
+}
+
+// A key-value backend applies a plan later than it made it: a renewal planned while the grant
+// lasted does not apply once the grant ended with the part still marked.
+TEST_F(ChunkserverSideLockPlanTest, ARenewalPlannedBeforeItsGrantEndedDoesNotApplyAfter) {
+	connect(0, kFirstVersionWithUnusedChunkLockRelease);
+	install({{&servers[0], {}}});
+	grantTheWriter();
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	const auto renewal = chunk_plan_modify(17, kGrantLock, 1, false, 0);
+	ASSERT_EQ(renewal.status, SAUNAFS_STATUS_OK);
+
+	ASSERT_EQ(chunk_unlock(17), SAUNAFS_STATUS_OK);
+	EXPECT_FALSE(chunk_mutation_plan_current(renewal));
+}
+
+// A grant can end while its lock command still waits (its client left). An answer decided before
+// that lock was installed arrives first: it leaves the new mark, which the lock's end or a later
+// answer clears.
+TEST_F(ChunkserverSideLockPlanTest, AnAnswerArrivingWhileALockCommandWaitsLeavesItsMark) {
+	connect(0, kFirstVersionWithUnusedChunkLockRelease);
+	install({{&servers[0], {}}});
+	grantTheWriter();
+	ASSERT_EQ(chunk_unlock(17), SAUNAFS_STATUS_OK);
+
+	chunk_got_unused_lock_release(servers[0].eptr, 17, kGrantVersion, {}, kGrantLock,
+	                              static_cast<uint8_t>(UnusedChunkLockRelease::kAbsent));
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	EXPECT_EQ(chunk_plan_modify(17, 0, 1, false, 0).status, SAUNAFS_ERROR_LOCKED);
 }
 
 TEST_F(IdleChunkSweepTest, DropsAnIdleChunkAndTakesBackWhatItAddedToTheTable) {
