@@ -28,6 +28,7 @@
 #include "common/integer_sequence.h"
 #include "common/saunafs_version.h"
 #include "config/cfg.h"
+#include "master/chunks.h"
 #include "master/matocsserv.h"
 
 struct csdb_hash {
@@ -61,6 +62,15 @@ std::array<csdbentry *, csdbentry::kMaxIdCount> gIdToCSEntry =
 
 namespace {
 
+// Retain generations when an entry is removed, so reusing its ID cannot revive old parts.
+std::array<uint32_t, csdbentry::kMaxIdCount> gConnectionGenerations{};
+
+uint32_t nextConnectionGeneration(uint16_t csid) {
+	auto &generation = gConnectionGenerations[csid];
+	if (++generation > csdbentry::kMaxConnectionGeneration) { generation = 1; }
+	return generation;
+}
+
 std::size_t acquireFreeIndex() {
 	// gIdToCSEntry[0] is head of free list
 	std::size_t index = reinterpret_cast<std::uintptr_t>(gIdToCSEntry[0]);
@@ -83,7 +93,9 @@ int csdb_new_connection(uint32_t ip, uint16_t port, matocsserventry *eptr) {
 			return -1;
 		}
 
+		it->second.connectionGeneration = nextConnectionGeneration(it->second.csid);
 		it->second.eptr = eptr;
+		chunk_invalidate_last_lookup();
 		return 0;
 	}
 
@@ -95,11 +107,13 @@ int csdb_new_connection(uint32_t ip, uint16_t port, matocsserventry *eptr) {
 	csdbentry &entry(gCSDB[std::make_pair(ip, port)]);
 
 	entry.csid = new_id;
+	entry.connectionGeneration = nextConnectionGeneration(entry.csid);
 	entry.eptr = eptr;
 	entry.label = matocsserv_get_label(eptr);
 
 	assert(!gIdToCSEntry[new_id]);
 	gIdToCSEntry[new_id] = &entry;
+	chunk_invalidate_last_lookup();
 
 	return 1;
 }
@@ -108,6 +122,7 @@ void csdb_lost_connection(uint32_t ip, uint16_t port) {
 	auto it = gCSDB.find(std::make_pair(ip, port));
 	if (it != gCSDB.end()) {
 		it->second.eptr = nullptr;
+		chunk_invalidate_last_lookup();
 	}
 }
 

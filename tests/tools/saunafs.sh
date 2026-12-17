@@ -1,6 +1,80 @@
 # The timeout watchdog forks before setup and must inherit this array.
 declare -gA saunafs_info_
 
+# Read the activation-window duration and monotonic observation time from a new
+# master's log entry. Capture the byte count before promotion to skip older entries.
+read_promotion_version_window_timing() {
+	local log_file="${1}" offset="${2}"
+	python3 - "${log_file}" "${offset}" "$(timeout_rescale_seconds 30)" <<'PY'
+from pathlib import Path
+import re
+import sys
+import time
+
+log = Path(sys.argv[1])
+offset = int(sys.argv[2])
+deadline = time.monotonic() + float(sys.argv[3])
+pattern = rb"existing-chunk version changes held for (\d+) s after master activation"
+while time.monotonic() < deadline:
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        match = re.search(pattern, stream.read())
+    if match:
+        # Observation follows arming, so adding the full duration safely overshoots expiry.
+        print(int(match.group(1)), f"{time.monotonic():.9f}")
+        break
+    time.sleep(0.1)
+else:
+    raise SystemExit("new master's version-change activation message not observed")
+PY
+}
+
+# Wait out the activation window before testing discovery independently.
+wait_for_promotion_version_window() {
+	local log_file="${1}" offset="${2}"
+	# Identity backends use their own admission policy and do not arm this guard.
+	if [[ "${saunafs_info_[metadata_backend]:-FILE}" == FDB ]]; then return; fi
+	local duration observed_at
+	read -r duration observed_at <<< "$(read_promotion_version_window_timing "${log_file}" "${offset}")"
+	python3 - "${observed_at}" "${duration}" <<'PY'
+import sys
+import time
+
+until = float(sys.argv[1]) + int(sys.argv[2])
+while time.monotonic() < until:
+    time.sleep(min(0.1, max(0, until - time.monotonic())))
+PY
+}
+
+# Wait until an offset from the observed activation entry, using its reported duration.
+wait_until_promotion_window_offset() {
+	local observed_at="${1}" offset_seconds="${2}"
+	python3 - "${observed_at}" "${offset_seconds}" <<'PY'
+import sys
+import time
+
+until = float(sys.argv[1]) + float(sys.argv[2])
+while time.monotonic() < until:
+    time.sleep(min(0.1, max(0, until - time.monotonic())))
+PY
+}
+
+# Fail if slow test setup would place the assertion too close to window expiry.
+assert_promotion_window_remaining() {
+	local observed_at="${1}" duration="${2}" minimum_remaining="${3}"
+	python3 - "${observed_at}" "${duration}" "${minimum_remaining}" <<'PY'
+import sys
+import time
+
+remaining = float(sys.argv[1]) + int(sys.argv[2]) - time.monotonic()
+minimum = float(sys.argv[3])
+if remaining < minimum:
+    raise SystemExit(
+        f"only {remaining:.2f}s remain in the promotion window; need {minimum:.2f}s"
+    )
+PY
+}
+
 # Usage: setup_local_empty_saunafs out_var
 # Configures and starts master, chunkserver and mounts
 # If out_var provided an associative array with name $out_var

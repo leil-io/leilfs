@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -31,6 +32,9 @@
 #include "common/network_address.h"
 #include "common/tls_session.h"
 #include "protocol/packet.h"
+
+/// Default retry period in seconds for chunkserver-to-master connections.
+inline constexpr uint32_t kDefaultChunkserverMasterReconnectionDelaySeconds = 5;
 
 class ServerConnection {
 public:

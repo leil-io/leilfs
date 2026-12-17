@@ -105,3 +105,52 @@ function wait_for_chunk_health_measurement() {
 		'test "$(chunk_health_measurement_generation_ "${port}")" -ge "$((generation + 2))"' \
 		"${timeout}"
 }
+
+# count_registered_parts <path>
+# Prints registered copies or XOR/EC parts across all chunks in a file, or 0
+# if none. Safe to poll during registration because fileinfo uses the
+# non-deferring chunks-info path.
+function count_registered_parts() {
+	local path="${1}"
+	saunafs fileinfo "${path}" 2>/dev/null | awk '$1 == "copy" { parts++ } END { print parts + 0 }'
+}
+
+# check_file_chunk_inventory <path> <expected_chunks> <parts_per_chunk>
+# Check each chunk independently without reads or on-demand discovery.
+function check_file_chunk_inventory() {
+	local fileinfo
+	fileinfo=$(saunafs fileinfo "${1}") || return 1
+
+	awk -v expected_chunks="${2}" -v expected_parts="${3}" '
+		BEGIN { chunks = 0 }
+		function check_chunk() {
+			if (chunks > 0 && parts != expected_parts) {
+				printf "chunk %d: expected %d parts, found %d\n", \
+					chunks - 1, expected_parts, parts > "/dev/stderr"
+				failed = 1
+			}
+		}
+		$1 == "chunk" {
+			check_chunk()
+			if ($2 != chunks ":") { failed = 1 }
+			chunks++
+			parts = 0
+		}
+		$1 == "copy" { parts++ }
+		END {
+			check_chunk()
+			if (chunks != expected_chunks) {
+				printf "expected %d chunks, found %d\n", expected_chunks, chunks > "/dev/stderr"
+				failed = 1
+			}
+			exit failed
+		}' <<< "${fileinfo}"
+}
+
+# Wait for the current process's pull inventory, not just advertised capacity.
+function wait_for_chunkserver_pull_registration() {
+	local id="$1" pid
+	pid=$(saunafs_chunkserver_daemon "$id" test | awk '/pid:/ { print $NF }')
+	assert_success test -n "$pid"
+	assert_eventually 'grep -Eq "chunkserver_${id}\[${pid}\].*master-driven chunk registration complete" "$ERROR_DIR/syslog.log"' '2 minutes'
+}
