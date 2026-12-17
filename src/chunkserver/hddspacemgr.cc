@@ -58,6 +58,7 @@
 #ifdef SAUNAFS_HAVE_THREAD_LOCAL
 #include <array>
 #endif // SAUNAFS_HAVE_THREAD_LOCAL
+#include <filesystem>
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -2277,6 +2278,14 @@ static int hddInternalTruncate(uint64_t chunkId, ChunkPartType chunkType,
 		return SAUNAFS_ERROR_WRONGVERSION;
 	}
 
+	// The chunk size bounds a standard part only: a part of a slice holds
+	// fewer blocks, and a data file grown past them is refused by the next
+	// lookup, which then deletes the part.
+	if ((length + SFSBLOCKSIZE - 1) / SFSBLOCKSIZE > chunk->maxBlocksInFile()) {
+		hddChunkRelease(chunk);
+		return SAUNAFS_ERROR_WRONGSIZE;
+	}
+
 	auto *disk = chunk->owner();
 	uint8_t *blockBuffer = getChunkBlockBuffer() + kCrcSize;
 	auto originalBlocks = chunk->blocks();
@@ -2503,6 +2512,12 @@ static int hddInternalDuplicateTruncate(uint64_t chunkId, uint32_t chunkVersion,
 
 	if (originalChunk->version() != chunkVersion && chunkVersion > 0) {
 		return SAUNAFS_ERROR_WRONGVERSION;
+	}
+
+	// As in hddInternalTruncate: a part of a slice holds fewer blocks than
+	// the chunk size allows.
+	if ((copyChunkLength + SFSBLOCKSIZE - 1) / SFSBLOCKSIZE > originalChunk->maxBlocksInFile()) {
+		return SAUNAFS_ERROR_WRONGSIZE;
 	}
 
 	if (copyChunkVersion == 0) {
@@ -2768,6 +2783,16 @@ void hddDiskRandomizeChunksForTests(IDisk *disk) {
 
 /* initialization */
 
+/// Whether the attributes of a part's copy at version on disk can be read.
+/// The copy is looked at through a chunk of its own, which is never recorded.
+static bool hddCopyAttributesReadable(IDisk *disk, uint64_t chunkId,
+                                      ChunkPartType chunkType, uint32_t version) {
+	const std::unique_ptr<IChunk> copy(disk->instantiateNewConcreteChunk(chunkId, chunkType));
+	copy->setVersion(version);
+	// Not as a scan: a disk records what a scan reads of a part's layout.
+	return hddUpdateChunkAttributesWithRetry(disk, copy.get(), false) == SAUNAFS_STATUS_OK;
+}
+
 static inline void hddAddChunkFromDiskScan(IDisk *disk,
                                            const std::string &fullname,
                                            uint64_t chunkId, uint32_t version,
@@ -2786,6 +2811,22 @@ static inline void hddAddChunkFromDiskScan(IDisk *disk,
 
 	bool isNewChunk = chunk->metaFilename().empty();
 
+	// A part is opened under the name it would be written under now, so a file
+	// under any other name, such as the retired "ec_" form of an erasure-coded
+	// part, cannot be used: leave it where it is.
+	if (std::filesystem::path(fullname).filename() !=
+	    chunk->generateMetadataFilenameForVersion(version)) {
+		safs::log_warn("hddAddChunkFromDiskScan: skipping {}: not in the current part file name "
+		               "format",
+		               fullname);
+		if (isNewChunk) {
+			hddDeleteChunkFromRegistry(chunk);
+		} else {
+			hddChunkRelease(chunk);
+		}
+		return;
+	}
+
 	if (!isNewChunk) {
 		// already have this chunk
 		if (version <= chunk->version()) {
@@ -2796,13 +2837,30 @@ static inline void hddAddChunkFromDiskScan(IDisk *disk,
 				               "could not be read",
 				               fullname, chunk->fullMetaFilename());
 			} else if (!disk->isReadOnly()) {
-				unlink(fullname.c_str());
+				// Through the disk, as the copy in use is deleted below, so that
+				// the data file goes with the metadata file.
+				const std::unique_ptr<IChunk> copy(
+				    disk->instantiateNewConcreteChunk(chunkId, chunkType));
+				copy->setVersion(version);
+				disk->unlinkChunk(copy.get());
 			}
 			hddChunkRelease(chunk);
 			return;
 		}
 
-		if (!disk->isReadOnly()) {
+		// Only a newer copy whose attributes can be read replaces the copy in
+		// use: deleting that one first would lose it to a newer copy whose
+		// data file is missing.
+		if (!hddCopyAttributesReadable(disk, chunkId, chunkType, version)) {
+			safs::log_warn("hddAddChunkFromDiskScan: keeping {}, as the attributes of the newer "
+			               "copy {} could not be read",
+			               chunk->fullMetaFilename(), fullname);
+			hddChunkRelease(chunk);
+			return;
+		}
+
+		// The copy in use is on its own disk, not necessarily the scanned one.
+		if (!chunk->owner()->isReadOnly()) {
 			chunk->owner()->unlinkChunk(chunk);
 		}
 	}

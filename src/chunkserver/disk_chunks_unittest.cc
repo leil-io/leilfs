@@ -153,3 +153,33 @@ TEST_F(DiskChunksTest, CornerCases) {
 	ASSERT_EQ(nullptr, diskChunks.chunkToTest());
 	ASSERT_EQ(nullptr, diskChunks.getRandomChunk());
 }
+
+TEST_F(DiskChunksTest, RemovingAChunkNeverInsertedChangesNothing) {
+	DiskChunks empty;
+	empty.remove(chunks_[50]);
+	EXPECT_EQ(0U, empty.size());
+	EXPECT_EQ(nullptr, empty.chunkToTest());
+	EXPECT_EQ(DiskChunks::kInvalidIndex, chunks_[50]->indexInDisk());
+
+	DiskChunks diskChunks;
+	for (size_t index = 0; index < 10; ++index) {
+		diskChunks.insert(chunks_[index]);
+	}
+	diskChunks.markAsTested(chunks_[3]);
+	diskChunks.markAsTested(chunks_[7]);
+
+	std::vector<DiskChunks::Index> indices;
+	for (size_t index = 0; index < 10; ++index) {
+		indices.push_back(chunks_[index]->indexInDisk());
+	}
+	IChunk *nextToTest = diskChunks.chunkToTest();
+
+	diskChunks.remove(chunks_[50]);
+
+	EXPECT_EQ(10U, diskChunks.size());
+	EXPECT_EQ(DiskChunks::kInvalidIndex, chunks_[50]->indexInDisk());
+	for (size_t index = 0; index < 10; ++index) {
+		EXPECT_EQ(indices[index], chunks_[index]->indexInDisk()) << "chunk " << index;
+	}
+	EXPECT_EQ(nextToTest, diskChunks.chunkToTest());
+}

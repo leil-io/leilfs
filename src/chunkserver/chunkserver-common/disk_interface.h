@@ -230,7 +230,9 @@ public:
 	/// lseeks the data file descriptor if possible
 	virtual off64_t lseekData(IChunk *chunk, off64_t offset, int whence) = 0;
 
-	/// Reads the complete CRC into the provided buffer.
+	/// Reads the complete CRC into the provided buffer, once the header is
+	/// found to hold the chunk's id and type and chunkVersion. Every version
+	/// is a valid one, 0xFFFFFFFF included.
 	/// This buffer usually matches with the gOpenChunks entry for this Chunk.
 	virtual int readChunkCrc(IChunk *chunk, uint32_t chunkVersion,
 	                         uint8_t *buffer) = 0;

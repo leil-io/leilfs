@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <deque>
 #include <mutex>
+#include <optional>
 
 #include "chunkserver-common/chunk_interface.h"
 #include "chunkserver-common/disk_interface.h"
@@ -123,8 +124,10 @@ void hddAdviseNoCache(IChunk *chunk);
 
 int hddIOEnd(IChunk *chunk);
 
+/// Opens the chunk's files on first use. Its header must hold chunkVersion,
+/// or the chunk's own version when none is given.
 int hddIOBegin(IChunk *chunk, int newFlag,
-               uint32_t chunkVersion = disk::kMaxUInt32Number);
+               std::optional<uint32_t> chunkVersion = std::nullopt);
 
 bool hddScansInProgress();
 

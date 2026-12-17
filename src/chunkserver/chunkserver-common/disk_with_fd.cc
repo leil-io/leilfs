@@ -331,10 +331,6 @@ int FDDisk::readChunkCrc(IChunk *chunk, uint32_t chunkVersion,
 		return SAUNAFS_ERROR_IO;
 	}
 
-	if (chunkVersion == disk::kMaxUInt32Number) {
-		chunkVersion = chunk->version();
-	}
-
 	if (chunk->id() != chunkSignature->chunkId() ||
 	    chunkVersion != chunkSignature->chunkVersion() ||
 	    chunk->type().getId() != chunkSignature->chunkType().getId()) {

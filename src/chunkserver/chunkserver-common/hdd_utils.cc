@@ -229,7 +229,7 @@ int hddIOEnd(IChunk *chunk) {
 	return SAUNAFS_STATUS_OK;
 }
 
-int hddIOBegin(IChunk *chunk, int newFlag, uint32_t chunkVersion) {
+int hddIOBegin(IChunk *chunk, int newFlag, std::optional<uint32_t> chunkVersion) {
 	LOG_AVG_TILL_END_OF_SCOPE0("hddIOBegin");
 	TRACETHIS();
 	assert(chunk);
@@ -289,7 +289,8 @@ int hddIOBegin(IChunk *chunk, int newFlag, uint32_t chunkVersion) {
 			chunk->readaheadHeader();
 			uint8_t *crcData =
 			    gOpenChunks.getResource(chunk->metaFD()).crcData();
-			status = chunk->owner()->readChunkCrc(chunk, chunkVersion, crcData);
+			status = chunk->owner()->readChunkCrc(
+			    chunk, chunkVersion.value_or(chunk->version()), crcData);
 			if (status != SAUNAFS_STATUS_OK) {
 				int errmem = errno;
 				gOpenChunks.release(chunk->metaFD(), eventloop_time());
@@ -386,12 +387,14 @@ IChunk *hddChunkFindOrCreatePlusLock(IDisk *disk, uint64_t chunkid,
 				if (attrStatus != SAUNAFS_STATUS_OK) {
 					// The chunk was found as available, but we can not
 					// update its attributes, let's recreate it only if
-					// requested
+					// requested. Its files go from its own disk, unless that
+					// disk is read-only; the new part is on the disk asked
+					// for, as a scan of another disk replaces it with the
+					// copy found there.
 					if (creationMode != disk::ChunkGetMode::kFindOnly) {
-						effectiveDisk->unlinkChunk(chunk);
+						if (!effectiveDisk->isReadOnly()) { effectiveDisk->unlinkChunk(chunk); }
 						chunksMapLock.lock();
-						chunk = hddRecreateChunk(effectiveDisk, chunk, chunkid,
-						                         chunkType);
+						chunk = hddRecreateChunk(disk, chunk, chunkid, chunkType);
 						return chunk;
 					}
 
@@ -406,8 +409,8 @@ IChunk *hddChunkFindOrCreatePlusLock(IDisk *disk, uint64_t chunkid,
 			return chunk;
 		case ChunkState::Deleted:
 			if (creationMode != disk::ChunkGetMode::kFindOnly) {  // Reuse it
-				chunk =
-				    hddRecreateChunk(effectiveDisk, chunk, chunkid, chunkType);
+				// On the disk asked for, whose list the caller adds it to.
+				chunk = hddRecreateChunk(disk, chunk, chunkid, chunkType);
 				return chunk;
 			}
 			if (chunk->condVar() != nullptr) {  // waiting threads - wake them up
@@ -452,17 +455,12 @@ IChunk *hddRecreateChunk(IDisk *disk, IChunk *chunk, uint64_t chunkId,
 	if (chunk != ChunkNotFound) {
 		assert(chunk->id() == chunkId);
 
-		if (chunk->state() != ChunkState::Deleted &&
-		    chunk->owner() != nullptr) {
-			const std::lock_guard lock(gTestsMutex);
-			disk->chunks().remove(chunk);
-			disk->setNeedRefresh(true);
-		}
-
 		waiting = std::move(chunk->condVar());
 
 		// It's possible to reuse object chunk if the format is the same,
 		// but it doesn't happen often enough to justify adding extra code.
+		// This also takes the chunk out of its own disk's list, which is not
+		// necessarily disk's: a scan replaces a copy with one on another disk.
 		hddRemoveChunkFromContainers(chunk);
 	}
 

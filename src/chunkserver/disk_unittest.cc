@@ -552,6 +552,56 @@ TEST(DiskTests, ReloadTakesOnlyTheMissingLock) {
 	EXPECT_FALSE(isLockFree(data + ".lock"));
 }
 
+TEST(DiskTests, ReloadAppliesTheReserveToDisksAlreadyInUse) {
+	TemporaryDirectory dir("/tmp", "disk-reload-reserve");
+	const std::string line = dir.name() + "/";
+	const ReloadCleanup cleanup;
+	configureDiskList(dir.name(), line);
+	struct LeaveFreeGuard {
+		uint64_t saved = disk::gLeaveFree;
+		~LeaveFreeGuard() { disk::gLeaveFree = saved; }
+	} const leaveFreeGuard;
+
+	disk::gLeaveFree = 1ULL << 30;
+	IDisk &disk = startDisk(line);
+	ASSERT_EQ(disk.leaveFreeSpace(), 1ULL << 30);
+	disk.setNeedRefresh(false);
+
+	// What a reload does on reading another HDD_LEAVE_SPACE_DEFAULT.
+	disk::gLeaveFree = 4ULL << 30;
+	DefaultDiskManager manager;
+	manager.reloadDisksFromCfg();
+	EXPECT_EQ(disk.leaveFreeSpace(), 4ULL << 30);
+	EXPECT_TRUE(disk.needRefresh());
+}
+
+TEST(DiskTests, ReadChunkCrcChecksTheVersionAskedForEvenTheLargest) {
+	TemporaryDirectory dir("/tmp", "disk-read-crc-version");
+	CmrDisk disk(disk::Configuration(dir.name() + "/"));
+	CmrChunk chunk(1, slice_traits::standard::ChunkPartType(), ChunkState::Locked);
+	chunk.setOwner(&disk);
+	// A version change away from 0xFFFFFFFF sets the new version before it
+	// opens the part, whose header still holds the old one.
+	chunk.setVersion(2);
+
+	std::vector<uint8_t> header(chunk.getHeaderSize(), 0);
+	uint8_t *signature = header.data() + chunk.getSignatureOffset();
+	disk.serializeEmptyChunkSignature(&signature, chunk.id(), 0xFFFFFFFF, chunk.type(), &chunk);
+	const std::string path = dir.name() + "/meta";
+	std::ofstream(path, std::ios::binary)
+	    .write(reinterpret_cast<const char *>(header.data()), header.size());
+	const int fd = ::open(path.c_str(), O_RDONLY);
+	ASSERT_GE(fd, 0);
+	chunk.setMetaFD(fd);
+
+	std::vector<uint8_t> crc(chunk.getCrcBlockSize());
+	EXPECT_EQ(disk.readChunkCrc(&chunk, 0xFFFFFFFF, crc.data()), SAUNAFS_STATUS_OK);
+	EXPECT_EQ(disk.readChunkCrc(&chunk, 2, crc.data()), SAUNAFS_ERROR_IO);
+
+	chunk.setMetaFD(-1);
+	::close(fd);
+}
+
 TEST(DiskTests, ReloadRefusesADiskListThatFailsToRead) {
 	TemporaryDirectory dir("/tmp", "disk-reload-read-error");
 	const std::string line = dir.name() + "/";
