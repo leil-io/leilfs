@@ -23,6 +23,7 @@
 
 #include "common/platform.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,8 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "common/generic_lru_cache.h"
 #include "common/goal.h"
@@ -41,6 +44,67 @@
 
 /// File-entry budget per cleanup step, shared across sessions and detached-cache eviction.
 inline constexpr size_t kSessionReleaseBatchSize = 1000;
+
+/// Inodes from an open files report still to be acquired or released, sorted, worked through a
+/// bounded number per event loop step. An inode the session opens meanwhile is dropped: marked,
+/// not erased, so dropping costs one binary search however long the list is.
+class ReportedInodes {
+public:
+	/// Replaces the list with @p sorted, which must be sorted and without duplicates.
+	void assign(std::vector<inode_t> sorted) {
+		inodes_ = std::move(sorted);
+		dropped_.assign(inodes_.size(), false);
+		next_ = 0;
+		remaining_ = inodes_.size();
+	}
+
+	/// Empties the list and frees its memory.
+	void clear() {
+		std::vector<inode_t>().swap(inodes_);
+		std::vector<bool>().swap(dropped_);
+		next_ = 0;
+		remaining_ = 0;
+	}
+
+	/// Number of inodes still to be handled.
+	size_t remaining() const { return remaining_; }
+	bool empty() const { return remaining_ == 0; }
+
+	/// Whether @p inode is still to be handled.
+	bool contains(inode_t inode) const { return find(inode) != kNotFound; }
+
+	/// Drops @p inode if it is still to be handled. @return whether it was.
+	bool drop(inode_t inode) {
+		const size_t index = find(inode);
+		if (index == kNotFound) { return false; }
+		dropped_[index] = true;
+		--remaining_;
+		return true;
+	}
+
+	/// Takes the next inode still to be handled. Call only when not empty().
+	inode_t take() {
+		while (dropped_[next_]) { ++next_; }
+		--remaining_;
+		return inodes_[next_++];
+	}
+
+private:
+	static constexpr size_t kNotFound = std::numeric_limits<size_t>::max();
+
+	size_t find(inode_t inode) const {
+		const auto first = inodes_.begin() + static_cast<std::ptrdiff_t>(next_);
+		const auto found = std::lower_bound(first, inodes_.end(), inode);
+		if (found == inodes_.end() || *found != inode) { return kNotFound; }
+		const auto index = static_cast<size_t>(found - inodes_.begin());
+		return dropped_[index] ? kNotFound : index;
+	}
+
+	std::vector<inode_t> inodes_;
+	std::vector<bool> dropped_;
+	size_t next_{};
+	size_t remaining_{};
+};
 
 /// Shared in-memory representation of one client session.
 ///
@@ -119,4 +183,15 @@ struct Session {
 	/// Next inode in the active view; empty when inactive. KV managers also use zero to queue
 	/// a not-yet-loaded page for continuation.
 	std::optional<inode_t> releaseCursor;
+	/// Files the latest open files report lists but the session does not hold yet, still to be
+	/// acquired. They are acquired before reportReleases, a bounded number per event loop step.
+	/// The next report replaces both lists; the last disconnect empties them.
+	ReportedInodes reportAcquires;
+	/// Files the session holds but its latest open files report left out, still to be released.
+	ReportedInodes reportReleases;
+	/// The log already says this session is close to its open files limit. Cleared once it
+	/// falls below that level again, so a later rise is logged again.
+	bool openFilesWarned{};
+	/// The log already says this session reached its open files limit (cleared as above).
+	bool openFilesLimitLogged{};
 };

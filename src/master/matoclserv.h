@@ -149,3 +149,6 @@ void matoclserv_test_disconnect(matoclserventry *eptr);
 
 /// Whether this test connection is marked KILL.
 bool matoclserv_test_connection_is_killed(const matoclserventry *eptr);
+
+/// Sets MAX_OPEN_FILES_PER_SESSION (0 for no limit), for tests.
+void matoclserv_test_set_open_files_limit(uint32_t limit);

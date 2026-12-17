@@ -120,6 +120,28 @@
 
 #define MaxPacketSize 1000000
 
+/// Default for MAX_OPEN_FILES_PER_SESSION.
+constexpr uint32_t kDefaultMaxOpenFilesPerSession = 1000000;
+
+/// Highest accepted MAX_OPEN_FILES_PER_SESSION.
+constexpr uint32_t kMaxOpenFilesPerSessionCeiling = 8U * 1024U * 1024U;
+
+/// Most files one CLTOMA_FUSE_RESERVED_INODES may list (64 MiB with 32-bit inodes). It does not
+/// follow MAX_OPEN_FILES_PER_SESSION, so a session far above that limit (files leaked before an
+/// upgrade, by a client that does not enforce it, or the limit lowered) can still report its
+/// closed files and shrink. MooseFS accepts client packets up to 50 MB.
+constexpr uint32_t kMaxReportedOpenFiles = 16U * 1024U * 1024U;
+
+/// Share of the open files limit, in percent, from which a session is reported in the log.
+constexpr uint64_t kOpenFilesWarningPercent = 80;
+
+/// Most files one session may hold open; 0 for no limit. Opening another one fails with
+/// SAUNAFS_ERROR_OUTOFMEMORY (ENOMEM on the client), so a mount that keeps files open without
+/// bound (an application or client leak, or an abusive workload) cannot grow the master's memory,
+/// or its open files report, without bound. The master returns that code for nothing else, and
+/// older clients know it, unlike a new code; SAUNAFS_ERROR_QUOTA would read as a real quota.
+static uint32_t gMaxOpenFilesPerSession = kDefaultMaxOpenFilesPerSession;
+
 // matoclserventry.mode
 enum class ClientConnectionMode : std::uint8_t {
 	KILL,			/// Connection is terminated,
@@ -2594,6 +2616,21 @@ void matoclserv_ping(matoclserventry *eptr, const uint8_t *data, uint32_t length
 	matoclserv_createpacket(eptr, ANTOAN_PING_REPLY, size);
 }
 
+/// Longest CLTOMA_FUSE_RESERVED_INODES a registered mount may send: kMaxReportedOpenFiles
+/// inodes. The packet lists every file the mount holds open, and MaxPacketSize alone would refuse
+/// it past 250000 files; the connection would then be dropped at every report.
+uint32_t matoclserv_reserved_inodes_packet_limit() {
+	return kMaxReportedOpenFiles * static_cast<uint32_t>(kinode_t_size);
+}
+
+/// Marks the connection as a registered mount, which may then send its open files report up to
+/// matoclserv_reserved_inodes_packet_limit(). Other peers never get that allowance.
+static void matoclserv_set_registered_mount(matoclserventry *eptr) {
+	eptr->registered = ClientState::kRegistered;
+	eptr->inputPacket.setMaxPacketSizeForType(CLTOMA_FUSE_RESERVED_INODES,
+	                                          matoclserv_reserved_inodes_packet_limit());
+}
+
 void matoclserv_fuse_register(matoclserventry *eptr, const uint8_t *data, uint32_t length) {
 	const uint8_t *rptr;
 	uint8_t *wptr;
@@ -2820,7 +2857,7 @@ void matoclserv_fuse_register(matoclserventry *eptr, const uint8_t *data, uint32
 
 			eptr->ioLimitsEnabled = true;
 			matoclserv_send_iolimits_cfg(eptr);
-			eptr->registered = ClientState::kRegistered;
+			matoclserv_set_registered_mount(eptr);
 			matoclserv_send_cluster_servers(eptr);
 			return;
 		case REGISTER_NEWMETASESSION:
@@ -2923,7 +2960,7 @@ void matoclserv_fuse_register(matoclserventry *eptr, const uint8_t *data, uint32
 			put32bit(&wptr, minTrashTime);
 			put32bit(&wptr, maxTrashTime);
 
-			eptr->registered = ClientState::kRegistered;
+			matoclserv_set_registered_mount(eptr);
 			matoclserv_send_cluster_servers(eptr);
 			return;
 		case REGISTER_RECONNECT:
@@ -2992,7 +3029,7 @@ void matoclserv_fuse_register(matoclserventry *eptr, const uint8_t *data, uint32
 					eptr->ioLimitsEnabled = true;
 					matoclserv_send_iolimits_cfg(eptr);
 				}
-				eptr->registered = ClientState::kRegistered;
+				matoclserv_set_registered_mount(eptr);
 				matoclserv_send_cluster_servers(eptr);
 			} else {
 				eptr->registered = ClientState::kOldTools;
@@ -3055,9 +3092,92 @@ void matoclserv_update_mount_info(matoclserventry *eptr, const uint8_t *data, ui
 	return commitResult;
 }
 
-void matoclserv_fuse_reserved_inodes(matoclserventry *eptr, const uint8_t *data, uint32_t length) {
-	const uint8_t *ptr;
+/// Reads MAX_OPEN_FILES_PER_SESSION (0 for no limit), keeping it at most
+/// kMaxOpenFilesPerSessionCeiling.
+static void matoclserv_configure_open_files_limit() {
+	uint32_t limit = cfg_getuint32("MAX_OPEN_FILES_PER_SESSION", kDefaultMaxOpenFilesPerSession);
+	if (limit > kMaxOpenFilesPerSessionCeiling) {
+		limit = kMaxOpenFilesPerSessionCeiling;
+		safs::log_warn("MAX_OPEN_FILES_PER_SESSION too big - setting it to {}", limit);
+	}
+	gMaxOpenFilesPerSession = limit;
+}
 
+/// Open files of @p session that count against MAX_OPEN_FILES_PER_SESSION: those it holds,
+/// except those its latest report closed and are not released yet, plus those its latest report
+/// lists and are not acquired yet.
+static size_t matoclserv_counted_open_files(const Session &session) {
+	const size_t held = session.openFilesSet.size();
+	return held - std::min(session.reportReleases.remaining(), held) +
+	       session.reportAcquires.remaining();
+}
+
+/// Set while some session may still have files from its open files report to acquire or release.
+static bool gReportWorkPending = false;
+
+/// Whether @p inode already counts against @p session's limit, so opening it again adds nothing:
+/// the session holds it and its latest report did not close it, or the report lists it.
+static bool matoclserv_counts_as_open(const Session &session, inode_t inode) {
+	if (session.reportAcquires.contains(inode)) { return true; }
+	return session.openFilesSet.contains(inode) && !session.reportReleases.contains(inode);
+}
+
+/// Takes @p inode out of what @p session's latest report still has to do, as the session has just
+/// opened it: released afterwards, it would no longer be open on the master while the client
+/// holds it; acquired afterwards, the acquire would only repeat the open's.
+static void matoclserv_take_reported_file(Session *session, inode_t inode) {
+	if (session == nullptr) { return; }
+	session->reportReleases.drop(inode);
+	session->reportAcquires.drop(inode);
+}
+
+/// Logs once when @p session reaches the warning level of its open files limit, given its
+/// @p openFiles, and lets the log report it again once it falls below that level.
+static void matoclserv_check_open_files_warning(Session &session, size_t openFiles) {
+	const uint64_t warningLevel =
+	    uint64_t{gMaxOpenFilesPerSession} * kOpenFilesWarningPercent / 100;
+	if (gMaxOpenFilesPerSession == 0 || openFiles < warningLevel) {
+		session.openFilesWarned = false;
+		session.openFilesLimitLogged = false;
+		return;
+	}
+	if (!session.openFilesWarned) {
+		session.openFilesWarned = true;
+		safs::log_warn("session {} ({}) holds {} files open, close to its limit of {} "
+		               "(MAX_OPEN_FILES_PER_SESSION)",
+		               session.sessionId, session.info, openFiles, gMaxOpenFilesPerSession);
+	}
+}
+
+/// Lets @p session open @p inode (0 for a file still to be created) unless it already holds
+/// MAX_OPEN_FILES_PER_SESSION files open. A file that already counts (see
+/// matoclserv_counts_as_open) is let through; one its latest report closed counts as new.
+/// @return SAUNAFS_STATUS_OK, or SAUNAFS_ERROR_OUTOFMEMORY when the limit is reached.
+uint8_t matoclserv_admit_open_file(Session *session, inode_t inode) {
+	if (session == nullptr || (inode != 0 && matoclserv_counts_as_open(*session, inode))) {
+		return SAUNAFS_STATUS_OK;
+	}
+
+	const size_t openFiles = matoclserv_counted_open_files(*session);
+	matoclserv_check_open_files_warning(*session, openFiles);
+	if (gMaxOpenFilesPerSession == 0 || openFiles < gMaxOpenFilesPerSession) {
+		return SAUNAFS_STATUS_OK;
+	}
+
+	if (!session->openFilesLimitLogged) {
+		session->openFilesLimitLogged = true;
+		safs::log_warn("session {} ({}) holds {} files open, its limit "
+		               "(MAX_OPEN_FILES_PER_SESSION); opening more files fails with ENOMEM until "
+		               "some close",
+		               session->sessionId, session->info, openFiles);
+	}
+	return SAUNAFS_ERROR_OUTOFMEMORY;
+}
+
+/// Sets MAX_OPEN_FILES_PER_SESSION directly, for tests.
+void matoclserv_test_set_open_files_limit(uint32_t limit) { gMaxOpenFilesPerSession = limit; }
+
+void matoclserv_fuse_reserved_inodes(matoclserventry *eptr, const uint8_t *data, uint32_t length) {
 	if (length % kinode_t_size != 0) {
 		safs_pretty_syslog(LOG_NOTICE,
 		                   "CLTOMA_FUSE_RESERVED_INODES - wrong size (%" PRIu32 "/N*%zu)", length,
@@ -3065,122 +3185,49 @@ void matoclserv_fuse_reserved_inodes(matoclserventry *eptr, const uint8_t *data,
 		eptr->mode = ClientConnectionMode::KILL;
 		return;
 	}
+	if (eptr->sessionData == nullptr) { return; }
 
-	ptr = data;
-	length /= kinode_t_size;
-	inode_t inode;
-	std::set<inode_t> inodes_to_reserve;
-	// read in advance all the files to reserve
-	while (length) {
-		length--;
-		getINode(&ptr, inode);
-		inodes_to_reserve.insert(inode);
+	// Read the reported inodes into a sorted vector without duplicates. Mounts send them sorted,
+	// so the sort is only a fallback; the comparison with the session's open files below is then
+	// one ordered pass.
+	const uint8_t *ptr = data;
+	std::vector<inode_t> reported(length / kinode_t_size);
+	for (inode_t &inode : reported) { getINode(&ptr, inode); }
+	if (!std::is_sorted(reported.begin(), reported.end())) {
+		std::sort(reported.begin(), reported.end());
+	}
+	reported.erase(std::unique(reported.begin(), reported.end()), reported.end());
+
+	// The work this report asks for commits only while this connection still serves the session.
+	{
+		auto fsOpContext = gFSOperations->createFilesystemOperationContext(
+		    FilesystemOperationContext::TransactionType::kReadWrite);
+		if (!matoclserv_still_serves(eptr, fsOpContext)) { return; }
 	}
 
-	FsContext context = FsContext::getForMaster(eventloop_time());
-
-	auto fsOpContext = gFSOperations->createFilesystemOperationContext(
-	    FilesystemOperationContext::TransactionType::kReadWrite);
-
-	// Flushing comes back on every exit, including a store error thrown out of this handler.
-	changelog_disable_flush();
-	struct FlushRestorer {
-		~FlushRestorer() { changelog_enable_flush(); }
-	} restoreFlush;
-
-	// The in-memory openFilesSet mutation for a batch is applied only after that
-	// batch's transaction commits. A failed commit rolls the backend back, so
-	// applying the memory change anyway would desynchronize the two (a later open
-	// would then re-acquire an inode the backend still considers acquired); the
-	// client retransmits its reserved list periodically, so a skipped batch just
-	// retries on the next message.
-	std::set<inode_t> &openFiles = eptr->sessionData->openFilesSet;
-	const bool transactional = fsOpContext.hasReadWriteTransaction();
-
-	// Each batch transaction commits only while this connection still serves the session.
-	if (!matoclserv_still_serves(eptr, fsOpContext)) { return; }
-
+	// Reported files the session does not hold are to be acquired; files it holds but the report
+	// left out are to be released. Either list can hold millions of files (a session re-created
+	// for a mount holding that many, or one whose files leaked), and each acquire or release
+	// writes a changelog entry, so both are worked through over the next event loop steps
+	// (matoclserv_apply_reports_a_bit), under a budget shared with session cleanup. This report
+	// replaces what an earlier one left undone: it is the mount's latest state.
+	Session &session = *eptr->sessionData;
+	const auto &openFiles = session.openFilesSet;
+	std::vector<inode_t> toAcquire;
+	std::set_difference(reported.begin(), reported.end(), openFiles.begin(), openFiles.end(),
+	                    std::back_inserter(toAcquire));
 	std::vector<inode_t> toRelease;
-	for (inode_t openFileIno : openFiles) {
-		if (inodes_to_reserve.contains(openFileIno)) {
-			// no need to remind this file as reserved, as it is already open
-			inodes_to_reserve.erase(openFileIno);
-		} else {
-			// release files not belonging to the reserve inodes list provided
-			toRelease.push_back(openFileIno);
-		}
+	std::set_difference(openFiles.begin(), openFiles.end(), reported.begin(), reported.end(),
+	                    std::back_inserter(toRelease));
+	std::vector<inode_t>().swap(reported);
+
+	session.reportAcquires.assign(std::move(toAcquire));
+	session.reportReleases.assign(std::move(toRelease));
+	if (!session.reportAcquires.empty() || !session.reportReleases.empty()) {
+		gReportWorkPending = true;
+		eventloop_make_next_poll_nonblocking();
 	}
-
-	size_t operationCount = 0;
-	std::vector<inode_t> releasedBatch;
-	std::vector<inode_t> acquiredBatch;
-
-	// Applies (on commit success) and drops the current batch's pending in-memory
-	// changes. A failed batch is dropped entirely: its backend writes rolled back
-	// with the transaction, so its memory changes must not be applied later.
-	auto applyBatches = [&openFiles, &releasedBatch, &acquiredBatch](bool committed) {
-		if (committed) {
-			for (inode_t released : releasedBatch) { openFiles.erase(released); }
-			for (inode_t acquired : acquiredBatch) { openFiles.insert(acquired); }
-		}
-		releasedBatch.clear();
-		acquiredBatch.clear();
-	};
-
-	for (inode_t openFileIno : toRelease) {
-		// A refused release keeps the file open in the session, so a later close or teardown
-		// releases it; forgetting it would leave the file open in the store for good.
-		if (matoclserv_release_refused(gFSOperations->release(context, fsOpContext, openFileIno,
-		                                                      eptr->sessionData->sessionId))) {
-			continue;
-		}
-		if (!transactional) {
-			openFiles.erase(openFileIno);
-			continue;
-		}
-		releasedBatch.push_back(openFileIno);
-		operationCount++;
-
-		if (operationCount >= kTransactionBatchSize) {
-			const bool committed = commitTransactionBatch(fsOpContext, operationCount);
-			if (!committed) {
-				safs::log_err("{}: failed to commit release batch for reserving inodes", __func__);
-			}
-			applyBatches(committed);
-			if (!matoclserv_still_serves(eptr, fsOpContext)) { return; }
-		}
-	}
-
-	for (const auto &inode_to_reserve : inodes_to_reserve) {
-		if (gFSOperations->acquire(context, fsOpContext, inode_to_reserve,
-		                           eptr->sessionData->sessionId) != SAUNAFS_STATUS_OK) {
-			continue;
-		}
-		if (!transactional) {
-			openFiles.insert(inode_to_reserve);
-			continue;
-		}
-		acquiredBatch.push_back(inode_to_reserve);
-		operationCount++;
-
-		if (operationCount >= kTransactionBatchSize) {
-			const bool committed = commitTransactionBatch(fsOpContext, operationCount);
-			if (!committed) {
-				safs::log_err("{}: failed to commit acquire batch for reserving inodes", __func__);
-			}
-			applyBatches(committed);
-			if (!matoclserv_still_serves(eptr, fsOpContext)) { return; }
-		}
-	}
-
-	// Commit the final batch for KV backends
-	if (transactional && operationCount > 0) {
-		const bool committed = fsOpContext.commitTransaction();
-		if (!committed) {
-			safs::log_err("{}: failed to commit final transaction for reserving inodes", __func__);
-		}
-		applyBatches(committed);
-	}
+	matoclserv_check_open_files_warning(session, matoclserv_counted_open_files(session));
 }
 
 void matoclserv_fuse_statfs(matoclserventry *eptr, const uint8_t *data, uint32_t length) {
@@ -3968,9 +4015,14 @@ void matoclserv_fuse_create(matoclserventry *eptr, PacketHeader header, const ui
 	OpReplay runCreate = [eptr, uid, gid, parentInode, name, mode, umask, flags,
 	                      replyData](FilesystemOperationContext &ctx) -> uint8_t {
 		FsContext context = matoclserv_get_context(eptr, uid, gid);
-		uint8_t opStatus =
-		    gFSOperations->mknod(context, ctx, parentInode, HString(name), FSNodeType::kFile, mode,
-		                         umask, 0, &replyData->first, replyData->second);
+		// Checked before mknod, so a session at its open files limit creates no file it could
+		// not open.
+		uint8_t opStatus = matoclserv_admit_open_file(eptr->sessionData, 0);
+		if (opStatus == SAUNAFS_STATUS_OK) {
+			opStatus = gFSOperations->mknod(context, ctx, parentInode, HString(name),
+			                                FSNodeType::kFile, mode, umask, 0, &replyData->first,
+			                                replyData->second);
+		}
 		if (opStatus == SAUNAFS_STATUS_OK) {
 			opStatus = ctx.getReadWriteTransaction() == nullptr
 			               ? matoclserv_insert_open_file(ctx, eptr->sessionData, replyData->first)
@@ -4611,9 +4663,15 @@ void matoclserv_fuse_open(matoclserventry *eptr, const uint8_t *data, uint32_t l
 	OpReplay runOpen = [eptr, uid, gid, inode, flags,
 	                    sharedAttr](FilesystemOperationContext &ctx) -> uint8_t {
 		FsContext context = matoclserv_get_context(eptr, uid, gid);
-		uint8_t st = ctx.getReadWriteTransaction() == nullptr
-		                 ? matoclserv_insert_open_file(ctx, eptr->sessionData, inode)
-		                 : matoclserv_acquire_open_file_persist(ctx, eptr->sessionData, inode);
+		// The limit is checked before the file leaves the report's lists: one the report closed
+		// counts as a new open.
+		uint8_t st = matoclserv_admit_open_file(eptr->sessionData, inode);
+		if (st == SAUNAFS_STATUS_OK) {
+			st = ctx.getReadWriteTransaction() == nullptr
+			         ? matoclserv_insert_open_file(ctx, eptr->sessionData, inode)
+			         : matoclserv_acquire_open_file_persist(ctx, eptr->sessionData, inode);
+		}
+		if (st == SAUNAFS_STATUS_OK) { matoclserv_take_reported_file(eptr->sessionData, inode); }
 		if (st == SAUNAFS_STATUS_OK) {
 			st = gFSOperations->openCheck(context, ctx, inode, flags, *sharedAttr);
 		}
@@ -7539,19 +7597,189 @@ void matocl_session_check() {
 	eventloop_make_next_poll_nonblocking();
 }
 
-/// Continues queued cleanup under a fresh shared file budget and soft deadline. More work
-/// requests a nonblocking poll; stalled passes wait for the periodic session check.
-void matocl_session_release_a_bit() {
+/// Continues queued session cleanup within @p budget files and @p deadline.
+static void matocl_session_release_step(size_t &budget,
+                                        std::chrono::steady_clock::time_point deadline) {
 	if (!gSessionReleasePending) { return; }
-	size_t budget = kSessionReleaseBatchSize;
-	const auto deadline = std::chrono::steady_clock::now() + kSessionReleaseTimeBudget;
-
 	gSessionReleasePending =
 	    matoclserv_continue_session_releases(budget, [&budget, deadline](Session *session) {
 		    return matocl_session_timedout(session, budget, /*startPass=*/false, deadline);
 	    });
+}
 
+/// Continues queued cleanup under a fresh shared file budget and soft deadline. More work
+/// requests a nonblocking poll; stalled passes wait for the periodic session check.
+void matocl_session_release_a_bit() {
+	size_t budget = kSessionReleaseBatchSize;
+	const auto deadline = std::chrono::steady_clock::now() + kSessionReleaseTimeBudget;
+	matocl_session_release_step(budget, deadline);
 	if (gSessionReleasePending) { eventloop_make_next_poll_nonblocking(); }
+}
+
+/// Acquires, then releases, the files @p eptr's session still has to from its latest open files
+/// report: at most @p budget of them, and none after @p deadline. Acquires go first, so a
+/// reported file is protected from being purged as soon as possible. Every change commits only
+/// while this connection still serves the session; when it no longer does, the rest is dropped,
+/// as the connection is closed and the session's next report or its teardown takes over.
+/// @param budget Decreased by the files visited; set to 0 once the deadline passes.
+static void matoclserv_apply_reported_files(matoclserventry *eptr, size_t &budget,
+                                            std::chrono::steady_clock::time_point deadline) {
+	Session &session = *eptr->sessionData;
+	auto &openFiles = session.openFilesSet;
+	const auto dropPending = [&session] {
+		session.reportAcquires.clear();
+		session.reportReleases.clear();
+	};
+
+	FsContext context = FsContext::getForMaster(eventloop_time());
+	auto fsOpContext = gFSOperations->createFilesystemOperationContext(
+	    FilesystemOperationContext::TransactionType::kReadWrite);
+	const bool transactional = fsOpContext.hasReadWriteTransaction();
+
+	changelog_disable_flush();
+	struct FlushRestorer {
+		~FlushRestorer() { changelog_enable_flush(); }
+	} restoreFlush;
+
+	if (!matoclserv_still_serves(eptr, fsOpContext)) {
+		dropPending();
+		return;
+	}
+
+	// With a transactional store, a batch's files enter or leave openFilesSet only once it
+	// commits. Files of a failed batch keep their former state, and the next report asks again.
+	size_t operationCount = 0;
+	std::vector<inode_t> acquiredBatch;
+	std::vector<inode_t> releasedBatch;
+	const auto commitBatch = [&]() {
+		const bool committed = commitTransactionBatch(fsOpContext, operationCount);
+		if (!committed) {
+			safs::log_err("{}: failed to commit open files report batch for session {}",
+			              __func__, session.sessionId);
+		} else {
+			for (inode_t acquired : acquiredBatch) { openFiles.insert(acquired); }
+			for (inode_t released : releasedBatch) { openFiles.erase(released); }
+		}
+		acquiredBatch.clear();
+		releasedBatch.clear();
+		return matoclserv_still_serves(eptr, fsOpContext);
+	};
+
+	while (budget != 0 && (!session.reportAcquires.empty() || !session.reportReleases.empty())) {
+		if (std::chrono::steady_clock::now() >= deadline) {
+			budget = 0;
+			break;
+		}
+		--budget;
+
+		if (!session.reportAcquires.empty()) {
+			const inode_t inode = session.reportAcquires.take();
+			if (openFiles.contains(inode) ||
+			    gFSOperations->acquire(context, fsOpContext, inode, session.sessionId) !=
+			        SAUNAFS_STATUS_OK) {
+				continue;
+			}
+			if (!transactional) {
+				openFiles.insert(inode);
+				continue;
+			}
+			acquiredBatch.push_back(inode);
+		} else {
+			const inode_t inode = session.reportReleases.take();
+			if (!openFiles.contains(inode)) { continue; }
+			// A refused release keeps the file open in the session, so its next report or its
+			// teardown releases it; forgetting it would leave the file open in the store for good.
+			if (matoclserv_release_refused(
+			        gFSOperations->release(context, fsOpContext, inode, session.sessionId))) {
+				continue;
+			}
+			if (!transactional) {
+				openFiles.erase(inode);
+				continue;
+			}
+			releasedBatch.push_back(inode);
+		}
+
+		if (++operationCount >= kTransactionBatchSize && !commitBatch()) {
+			dropPending();
+			return;
+		}
+	}
+
+	if (transactional && operationCount > 0 && !commitBatch()) {
+		dropPending();
+		return;
+	}
+	if (session.reportAcquires.empty() && session.reportReleases.empty()) { dropPending(); }
+	matoclserv_check_open_files_warning(session, matoclserv_counted_open_files(session));
+}
+
+/// Continues the work open files reports left, within @p budget files and @p deadline. The
+/// budget is shared evenly between the sessions with work left, so one report with very many
+/// files does not hold up the others. Sessions being torn down, or with no connection left, are
+/// skipped: their teardown or their next report takes over.
+static void matoclserv_apply_reports_step(size_t &budget,
+                                          std::chrono::steady_clock::time_point deadline) {
+	if (!gReportWorkPending) { return; }
+
+	std::vector<matoclserventry *> owners;
+	std::set<Session *> seen;
+	for (const auto &entry : matoclservList) {
+		Session *session = entry->sessionData;
+		if (session == nullptr || entry->mode == ClientConnectionMode::KILL ||
+		    entry->registered != ClientState::kRegistered || session->closing ||
+		    session->releaseCursor ||
+		    (session->reportAcquires.empty() && session->reportReleases.empty()) ||
+		    !seen.insert(session).second) {
+			continue;
+		}
+		owners.push_back(entry.get());
+	}
+
+	const size_t share = std::max<size_t>(1, budget / std::max<size_t>(1, owners.size()));
+
+	gReportWorkPending = false;
+	for (matoclserventry *owner : owners) {
+		if (budget != 0) {
+			const size_t granted = std::min(share, budget);
+			size_t left = granted;
+			matoclserv_apply_reported_files(owner, left, deadline);
+			budget -= granted - left;
+			if (std::chrono::steady_clock::now() >= deadline) { budget = 0; }
+		}
+		const Session &session = *owner->sessionData;
+		if (!session.reportAcquires.empty() || !session.reportReleases.empty()) {
+			gReportWorkPending = true;
+		}
+	}
+}
+
+/// Continues the work open files reports left under a fresh budget and soft deadline.
+void matoclserv_apply_reports_a_bit() {
+	size_t budget = kSessionReleaseBatchSize;
+	const auto deadline = std::chrono::steady_clock::now() + kSessionReleaseTimeBudget;
+	matoclserv_apply_reports_step(budget, deadline);
+	if (gReportWorkPending) { eventloop_make_next_poll_nonblocking(); }
+}
+
+/// One event loop step of open files work: session cleanup, then what open files reports left.
+/// Both share one budget of files and one soft deadline, so together they take no longer per step
+/// than either did alone. When both have work, session cleanup gets at most half the budget.
+void matoclserv_open_files_work_a_bit() {
+	if (!gSessionReleasePending && !gReportWorkPending) { return; }
+
+	size_t budget = kSessionReleaseBatchSize;
+	const auto deadline = std::chrono::steady_clock::now() + kSessionReleaseTimeBudget;
+
+	const size_t cleanupShare = gReportWorkPending ? budget / 2 : budget;
+	size_t cleanupLeft = cleanupShare;
+	matocl_session_release_step(cleanupLeft, deadline);
+	budget -= cleanupShare - cleanupLeft;
+	if (std::chrono::steady_clock::now() >= deadline) { budget = 0; }
+
+	matoclserv_apply_reports_step(budget, deadline);
+
+	if (gSessionReleasePending || gReportWorkPending) { eventloop_make_next_poll_nonblocking(); }
 }
 
 /// Ends @p cleanup's chunk operation in @p fsOpContext. A lock the store no longer holds for
@@ -7644,6 +7872,11 @@ void matocl_before_disconnect(matoclserventry *eptr) {
 			eptr->sessionData->disconnectedTimestamp = eventloop_time();
 			// Wake file-backed release work once the last connection leaves.
 			if (eptr->sessionData->releaseCursor) { gSessionReleasePending = true; }
+			// What its last report left undone is dropped: files still to release stay open in
+			// the session, and its next report after reconnecting, or its teardown, deals with
+			// them; files still to acquire are listed again by that next report.
+			eptr->sessionData->reportAcquires.clear();
+			eptr->sessionData->reportReleases.clear();
 		}
 
 		matoclserv_session_disconnected(eptr->sessionData);
@@ -8559,7 +8792,8 @@ void matoclserv_become_master() {
 	}
 
 	eventloop_timeregister(TIMEMODE_RUN_LATE, 10, 0, matocl_session_check);
-	eventloop_eachloopregister(matocl_session_release_a_bit);
+	// Session cleanup and open files reports share one budget per loop step.
+	eventloop_eachloopregister(matoclserv_open_files_work_a_bit);
 
 	// Only backends that record lock answers need a periodic pass to deliver them.
 	if (matoclserv_records_lock_answers()) {
@@ -8582,6 +8816,7 @@ void matoclserv_reload() {
 	}
 
 	matoclserv_configure_session_sustain_time();
+	matoclserv_configure_open_files_limit();
 
 	matoclserv_iolimits_reload();
 
@@ -8643,6 +8878,7 @@ int matoclserv_network_init() {
 	gDebugInjectConflicts = cfg_getuint32("MATOCL_DEBUG_INJECT_COMMIT_CONFLICTS", 0U);
 	gDebugInjectReadConflicts = cfg_getuint32("MATOCL_DEBUG_INJECT_READ_CONFLICTS", 0U);
 	gDebugInjectRecoveryErrors = cfg_getuint32("MATOCL_DEBUG_INJECT_RECOVERY_ERRORS", 0U);
+	matoclserv_configure_open_files_limit();
 
 	fs_register_commit_pipeline_idle_check(matoclserv_commit_pipeline_idle);
 
