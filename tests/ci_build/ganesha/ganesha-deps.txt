@@ -28,6 +28,7 @@ libkrb5-dev
 libnfsidmap-dev
 libnsl-dev
 librdmacm-dev
+libssl-dev
 libunwind-dev
 liburcu-dev
 lsb-release
