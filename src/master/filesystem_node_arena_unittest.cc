@@ -53,6 +53,75 @@ TEST_F(FSNodeArenaTest, AdoptPinsAndLookupReturnsSameInstance) {
 	EXPECT_EQ(*pinned, node);
 }
 
+TEST_F(FSNodeArenaTest, OnlyCreatedFileAdoptionIntroducesInitialRows) {
+	// A node adopted the ordinary way is never marked; only a file adopted by its creator is.
+	FSNodeArena arena;
+	EXPECT_FALSE(arena.hasInitialFileRows(7));
+	ASSERT_NE(arena.adopt(7, makeNode(7)), nullptr);
+	EXPECT_FALSE(arena.hasInitialFileRows(7));
+	ASSERT_NE(arena.adoptCreatedFile(8, makeNode(8)), nullptr);
+	EXPECT_TRUE(arena.hasInitialFileRows(8));
+
+	// Clearing the mark is permanent for the node the arena holds.
+	arena.invalidateInitialFileRows(8);
+	EXPECT_FALSE(arena.hasInitialFileRows(8));
+
+	// An inode the arena never saw must stay unknown: an empty entry would be a tombstone, which
+	// lookup() reports as a deleted node.
+	arena.invalidateInitialFileRows(9);
+	EXPECT_FALSE(arena.lookup(9).has_value());
+}
+
+TEST_F(FSNodeArenaTest, CreatedAdoptionCannotFlagAnAlreadyPinnedNode) {
+	// Adopting over a pinned node must keep the older instance and must not mark it.
+	FSNodeArena arena;
+	FSNode *original = makeNode(7);
+	ASSERT_EQ(arena.adopt(7, original), original);
+	EXPECT_EQ(arena.adoptCreatedFile(7, makeNode(7)), original);
+	EXPECT_FALSE(arena.hasInitialFileRows(7));
+
+	// Adopting the same pointer again also cannot restore a cleared mark.
+	ASSERT_NE(arena.adoptCreatedFile(8, makeNode(8)), nullptr);
+	arena.invalidateInitialFileRows(8);
+	EXPECT_EQ(arena.adoptCreatedFile(8, *arena.lookup(8)), *arena.lookup(8));
+	EXPECT_FALSE(arena.hasInitialFileRows(8));
+}
+
+TEST_F(FSNodeArenaTest, BothTombstonesDropInitialRowsAndRepinningCannotRestoreThem) {
+	// Both ways of releasing a node must keep its mark from reaching a later owner of the inode.
+	for (const bool retainMetadata : {false, true}) {
+		FSNodeArena arena;
+		FSNode *original = makeNode(7);
+		ASSERT_EQ(arena.adoptCreatedFile(7, original), original);
+		ASSERT_TRUE(arena.hasInitialFileRows(7));
+		if (retainMetadata) {
+			arena.releaseNodeOwnershipAndTombstone(7);
+		} else {
+			arena.releaseAndTombstone(7);
+		}
+		FSNode::destroy(original);
+		EXPECT_FALSE(arena.hasInitialFileRows(7));
+		ASSERT_NE(arena.adoptCreatedFile(7, makeNode(7)), nullptr);
+		EXPECT_FALSE(arena.hasInitialFileRows(7));
+	}
+}
+
+TEST_F(FSNodeArenaTest, InitialRowsFollowMovesAndReplaceThePreviousAttempt) {
+	// A move carries the marks with the nodes and drops what the destination held before.
+	FSNodeArena source;
+	ASSERT_NE(source.adoptCreatedFile(7, makeNode(7)), nullptr);
+	FSNodeArena moved(std::move(source));
+	EXPECT_TRUE(moved.hasInitialFileRows(7));
+	EXPECT_FALSE(source.hasInitialFileRows(7));
+
+	FSNodeArena destination;
+	ASSERT_NE(destination.adoptCreatedFile(8, makeNode(8)), nullptr);
+	destination = std::move(moved);
+	EXPECT_TRUE(destination.hasInitialFileRows(7));
+	EXPECT_FALSE(destination.hasInitialFileRows(8));
+	EXPECT_FALSE(moved.hasInitialFileRows(7));
+}
+
 TEST_F(FSNodeArenaTest, ChunkTableMetadataDefaultsAndRoundTrips) {
 	FSNodeArena arena;
 	EXPECT_EQ(arena.chunkTableMeta(7), nullptr);

@@ -48,8 +48,8 @@ FSNodeArena &FSNodeArena::operator=(FSNodeArena &&other) noexcept {
 FSNodeArena::~FSNodeArena() { destroyAll(); }
 
 void FSNodeArena::destroyAll() {
-	for (auto &[_, node] : nodes_) {
-		if (node != nullptr) { FSNode::destroy(node); }
+	for (auto &[inode, entry] : nodes_) {
+		if (entry.node != nullptr) { FSNode::destroy(entry.node); }
 	}
 	nodes_.clear();
 	chunkTableMetadata_.clear();
@@ -58,25 +58,42 @@ void FSNodeArena::destroyAll() {
 std::optional<FSNode *> FSNodeArena::lookup(inode_t inode) const {
 	auto entryIt = nodes_.find(inode);
 	if (entryIt == nodes_.end()) { return std::nullopt; }
-	return entryIt->second;
+	return entryIt->second.node;
 }
 
-FSNode *FSNodeArena::adopt(inode_t inode, FSNode *node) {
+FSNode *FSNodeArena::adopt(inode_t inode, FSNode *node) { return adoptNode(inode, node, false); }
+
+FSNode *FSNodeArena::adoptCreatedFile(inode_t inode, FSNode *node) {
+	return adoptNode(inode, node, true);
+}
+
+FSNode *FSNodeArena::adoptNode(inode_t inode, FSNode *node, bool createdFile) {
 	assert(node != nullptr);
+	assert(!createdFile || node->type == FSNodeType::kFile);
 	// A mismatched key would pin/dedup/tombstone under the wrong inode, e.g. from a
 	// corrupt backend record whose serialized id disagrees with the key it was read from.
 	assert(node->id == inode);
-	auto [entryIt, inserted] = nodes_.emplace(inode, node);
+	auto [entryIt, inserted] = nodes_.emplace(inode, Entry{node, createdFile});
 	if (!inserted) {
-		if (entryIt->second == nullptr) {
+		if (entryIt->second.node == nullptr) {
 			// Re-pin over a tombstone: the inode was deleted and recreated in this operation.
-			entryIt->second = node;
-		} else if (entryIt->second != node) {
+			entryIt->second = Entry{node, false};
+		} else if (entryIt->second.node != node) {
 			// The inode is already pinned; keep that instance so existing borrows stay valid.
 			FSNode::destroy(node);
 		}
 	}
-	return entryIt->second;
+	return entryIt->second.node;
+}
+
+bool FSNodeArena::hasInitialFileRows(inode_t inode) const {
+	const auto entry = nodes_.find(inode);
+	return entry != nodes_.end() && entry->second.initialFileRows;
+}
+
+void FSNodeArena::invalidateInitialFileRows(inode_t inode) {
+	const auto entry = nodes_.find(inode);
+	if (entry != nodes_.end()) { entry->second.initialFileRows = false; }
 }
 
 OutOfLineChunkTableMeta *FSNodeArena::chunkTableMeta(inode_t inode) {
@@ -102,4 +119,4 @@ void FSNodeArena::releaseAndTombstone(inode_t inode) {
 	chunkTableMetadata_.erase(inode);
 }
 
-void FSNodeArena::releaseNodeOwnershipAndTombstone(inode_t inode) { nodes_[inode] = nullptr; }
+void FSNodeArena::releaseNodeOwnershipAndTombstone(inode_t inode) { nodes_[inode] = {}; }
