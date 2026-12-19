@@ -24,6 +24,7 @@
 #include <cassert>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -216,6 +217,16 @@ public:
 		return std::ranges::find(versionstampedKeys_, key) != versionstampedKeys_.end();
 	}
 
+	/// Records what this attempt read from @p key at its read version (std::nullopt: absent), so
+	/// reading it again costs no call to the store; a second call for @p key replaces the value.
+	/// The value holds only until the attempt writes @p key, which the caller checks before each
+	/// use. Attempt-scoped like markVersionstampWritten().
+	void rememberRead(const kv::Key &key, std::optional<kv::Value> value) const;
+
+	/// Returns what rememberRead() recorded for @p key, or nullptr when nothing was. A later
+	/// rememberRead() invalidates the pointer, so use it at once.
+	const std::optional<kv::Value> *rememberedRead(const kv::Key &key) const;
+
 	/// Marks this context as the shared transaction of a client group-commit batch.
 	/// Batch bodies stage in-memory-derived blind writes long before the batch's
 	/// asynchronous commit is submitted; those writes must be conflict-checked (see
@@ -227,6 +238,15 @@ public:
 	bool isGroupCommitBatch() const { return groupCommitBatch_; }
 
 private:
+	/// One key this attempt read; see rememberRead().
+	struct RememberedRead {
+		/// The key read.
+		kv::Key key;
+
+		/// What the store answered (std::nullopt: absent).
+		std::optional<kv::Value> value;
+	};
+
 	/// The active read-write transaction (if any)
 	std::unique_ptr<kv::IReadWriteTransaction> rwTransaction_ = nullptr;
 
@@ -257,6 +277,9 @@ private:
 
 	/// See markVersionstampWritten(); mutable like nodeArena_.
 	mutable std::vector<kv::Key> versionstampedKeys_;
+
+	/// See rememberRead(); mutable like nodeArena_.
+	mutable std::vector<RememberedRead> rememberedReads_;
 
 	/// Type-erased backend effects whose lifetime is tied to the transaction.
 	mutable std::unique_ptr<FilesystemTransactionEffects> transactionEffects_;
