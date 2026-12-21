@@ -105,6 +105,7 @@ void FilesystemOperationContext::rememberRead(const kv::Key &key,
 
 const std::optional<kv::Value> *FilesystemOperationContext::rememberedRead(
     const kv::Key &key) const {
+	if (versionstampWritten(key)) { return nullptr; }
 	const auto entry = std::ranges::find(rememberedReads_, key, &RememberedRead::key);
 	return entry != rememberedReads_.end() ? &entry->value : nullptr;
 }

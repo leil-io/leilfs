@@ -84,3 +84,25 @@ TEST(FilesystemOperationContextTest, RememberedReadsBelongToOneAttempt) {
 	moved = FilesystemOperationContext();
 	EXPECT_EQ(moved.rememberedRead(other), nullptr);
 }
+
+// A versionstamped value is unknown until the commit, so once the attempt writes one to a key, the
+// context stops answering for that key, also for a value remembered after the write, and keeps
+// answering for the other keys.
+TEST(FilesystemOperationContextTest, VersionstampedWriteEndsTheRememberedRead) {
+	const kv::Key written{'a'};
+	const kv::Key other{'b'};
+	const kv::Value value{1, 2};
+
+	FilesystemOperationContext attempt;
+	attempt.rememberRead(written, value);
+	attempt.rememberRead(other, value);
+	ASSERT_NE(attempt.rememberedRead(written), nullptr);
+
+	attempt.markVersionstampWritten(written);
+	EXPECT_EQ(attempt.rememberedRead(written), nullptr);
+	ASSERT_NE(attempt.rememberedRead(other), nullptr);
+	EXPECT_EQ(*attempt.rememberedRead(other), value);
+
+	attempt.rememberRead(written, value);
+	EXPECT_EQ(attempt.rememberedRead(written), nullptr);
+}
