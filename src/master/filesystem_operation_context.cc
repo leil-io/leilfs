@@ -53,6 +53,7 @@ FilesystemOperationContext &FilesystemOperationContext::operator=(
 	groupCommitBatch_ = other.groupCommitBatch_;
 	commitConfirmed_ = other.commitConfirmed_;
 	versionstampedKeys_ = std::move(other.versionstampedKeys_);
+	rememberedReads_ = std::move(other.rememberedReads_);
 	transactionEffects_ = std::move(other.transactionEffects_);
 	transactionEffectsFinished_ = other.transactionEffectsFinished_;
 
@@ -90,6 +91,23 @@ kv::IReadOnlyTransaction *FilesystemOperationContext::getReadOnlyTransaction() c
 
 kv::IReadWriteTransaction *FilesystemOperationContext::getReadWriteTransaction() const {
 	return rwTransaction_.get();
+}
+
+void FilesystemOperationContext::rememberRead(const kv::Key &key,
+                                              std::optional<kv::Value> value) const {
+	const auto entry = std::ranges::find(rememberedReads_, key, &RememberedRead::key);
+	if (entry != rememberedReads_.end()) {
+		entry->value = std::move(value);
+		return;
+	}
+	rememberedReads_.push_back({.key = key, .value = std::move(value)});
+}
+
+const std::optional<kv::Value> *FilesystemOperationContext::rememberedRead(
+    const kv::Key &key) const {
+	if (versionstampWritten(key)) { return nullptr; }
+	const auto entry = std::ranges::find(rememberedReads_, key, &RememberedRead::key);
+	return entry != rememberedReads_.end() ? &entry->value : nullptr;
 }
 
 std::unique_ptr<kv::IReadWriteTransaction>

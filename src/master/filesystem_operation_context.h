@@ -24,6 +24,7 @@
 #include <cassert>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -123,9 +124,9 @@ public:
 	/// Relinquishes ownership of the read-write transaction (nullptr if none). Used by
 	/// the retry coordinator to retain the transaction across attempts (backend
 	/// recovery keeps its accumulated backoff) while this context, with all its
-	/// attempt-scoped state (arena, deferred changelog buffer, confirmation flag), is
-	/// discarded. After this call the context has no transaction and should only be
-	/// destroyed.
+	/// attempt-scoped state (arena, deferred changelog buffer, confirmation flag, versionstamped
+	/// keys, remembered reads), is discarded. After this call the context has no transaction and
+	/// should only be destroyed.
 	std::unique_ptr<kv::IReadWriteTransaction> releaseReadWriteTransaction();
 
 	/// Returns the backend-owned effects object, or nullptr when none is attached.
@@ -216,6 +217,20 @@ public:
 		return std::ranges::find(versionstampedKeys_, key) != versionstampedKeys_.end();
 	}
 
+	/// Records what this attempt read from @p key at its read version (std::nullopt: absent), so
+	/// reading it again costs no call to the store; a second call for @p key replaces the value.
+	/// Remember only a key the attempt does not write, or writes only with a versionstamp recorded
+	/// by markVersionstampWritten(): a plain write is not seen here, so the value read before it
+	/// would still be answered, also to the other members of a group-commit batch, which share the
+	/// attempt. Meant for a few keys per attempt, as the lookup is a linear search.
+	/// Attempt-scoped like markVersionstampWritten().
+	void rememberRead(const kv::Key &key, std::optional<kv::Value> value) const;
+
+	/// Returns what rememberRead() recorded for @p key, or nullptr when nothing was or when
+	/// markVersionstampWritten() recorded @p key in this attempt. A later rememberRead()
+	/// invalidates the pointer, so use it at once.
+	const std::optional<kv::Value> *rememberedRead(const kv::Key &key) const;
+
 	/// Marks this context as the shared transaction of a client group-commit batch.
 	/// Batch bodies stage in-memory-derived blind writes long before the batch's
 	/// asynchronous commit is submitted; those writes must be conflict-checked (see
@@ -227,6 +242,15 @@ public:
 	bool isGroupCommitBatch() const { return groupCommitBatch_; }
 
 private:
+	/// One key this attempt read; see rememberRead().
+	struct RememberedRead {
+		/// The key read.
+		kv::Key key;
+
+		/// What the store answered (std::nullopt: absent).
+		std::optional<kv::Value> value;
+	};
+
 	/// The active read-write transaction (if any)
 	std::unique_ptr<kv::IReadWriteTransaction> rwTransaction_ = nullptr;
 
@@ -257,6 +281,9 @@ private:
 
 	/// See markVersionstampWritten(); mutable like nodeArena_.
 	mutable std::vector<kv::Key> versionstampedKeys_;
+
+	/// See rememberRead(); mutable like nodeArena_.
+	mutable std::vector<RememberedRead> rememberedReads_;
 
 	/// Type-erased backend effects whose lifetime is tied to the transaction.
 	mutable std::unique_ptr<FilesystemTransactionEffects> transactionEffects_;
