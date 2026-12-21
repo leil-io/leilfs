@@ -455,12 +455,17 @@ IChunk *hddRecreateChunk(IDisk *disk, IChunk *chunk, uint64_t chunkId,
 	if (chunk != ChunkNotFound) {
 		assert(chunk->id() == chunkId);
 
+		if (chunk->state() != ChunkState::Deleted &&
+		    chunk->owner() != nullptr) {
+			const std::lock_guard lock(gTestsMutex);
+			chunk->owner()->chunks().remove(chunk);
+			chunk->owner()->setNeedRefresh(true);
+		}
+
 		waiting = std::move(chunk->condVar());
 
 		// It's possible to reuse object chunk if the format is the same,
 		// but it doesn't happen often enough to justify adding extra code.
-		// This also takes the chunk out of its own disk's list, which is not
-		// necessarily disk's: a scan replaces a copy with one on another disk.
 		hddRemoveChunkFromContainers(chunk);
 	}
 
