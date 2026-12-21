@@ -76,6 +76,18 @@ public:
 	/// node is destroyed and the pinned instance returned; adopting over a tombstone re-pins.
 	[[nodiscard]] FSNode *adopt(inode_t inode, FSNode *node);
 
+	/// Adopts a regular file the operation just created and, only when the inode is new to the
+	/// arena, marks it: the backend knows the initial state of the file's rows until it changes
+	/// them. An already pinned inode or a tombstone keeps adopt()'s contract and is not marked.
+	[[nodiscard]] FSNode *adoptCreatedFile(inode_t inode, FSNode *node);
+
+	/// Whether the backend may infer the initial rows of this operation-created file.
+	/// The backend must invalidate before changing any row it infers from this flag.
+	bool hasInitialFileRows(inode_t inode) const;
+
+	/// Stops initial-row inference for this inode for the rest of the operation.
+	void invalidateInitialFileRows(inode_t inode);
+
 	/// Returns the KV chunk-table metadata attached to @p inode, or nullptr when absent.
 	OutOfLineChunkTableMeta *chunkTableMeta(inode_t inode);
 	const OutOfLineChunkTableMeta *chunkTableMeta(inode_t inode) const;
@@ -97,10 +109,18 @@ public:
 	void releaseNodeOwnershipAndTombstone(inode_t inode);
 
 private:
+	/// An owned node or tombstone, with facts that share the node's operation lifetime.
+	struct Entry {
+		FSNode *node = nullptr;        ///< Owned instance, or nullptr for a tombstone.
+		bool initialFileRows = false;  ///< Created file whose backend-inferred rows are untouched.
+	};
+
+	FSNode *adoptNode(inode_t inode, FSNode *node, bool createdFile);
+
 	void destroyAll();
 
-	/// Owned nodes by inode; a null value is a tombstone for a node deleted this operation.
-	std::unordered_map<inode_t, FSNode *> nodes_;
+	/// Owned nodes by inode, including tombstones for nodes deleted this operation.
+	std::unordered_map<inode_t, Entry> nodes_;
 
 	/// KV-only file chunk-table metadata. Empty for in-memory Master and Shadow operations.
 	std::unordered_map<inode_t, OutOfLineChunkTableMeta> chunkTableMetadata_;
