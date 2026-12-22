@@ -333,7 +333,7 @@ TEST(SessionManagerFileTests, RetirementSurvivesDownloadCompletedBeforeCheckpoin
 	shadow.storeSessions();
 
 	// The download captures the master's session file before retirement is replayed.
-	const char *download = "sessions.sfs.download.tmp";
+	const char *download = "sessions.leil.download.tmp";
 	ASSERT_TRUE(std::filesystem::copy_file(kSessionsFilename, download));
 	shadow.applySessionRetirement(42);
 
@@ -361,7 +361,7 @@ TEST(SessionManagerFileTests, RetirementSurvivesDownloadCompletedAfterCheckpoint
 	shadow.storeSessions();
 
 	// The download captures the old file, but remains in flight through the checkpoint.
-	const char *download = "sessions.sfs.download.tmp";
+	const char *download = "sessions.leil.download.tmp";
 	ASSERT_TRUE(std::filesystem::copy_file(kSessionsFilename, download));
 	shadow.applySessionRetirement(42);
 	ASSERT_TRUE(shadow.flushSessionRetirements());
