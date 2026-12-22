@@ -21,6 +21,9 @@
 #include <gtest/gtest.h>
 #include <sys/poll.h>
 
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -30,6 +33,7 @@
 #include "chunkserver-common/cmr_disk.h"
 #include "chunkserver-common/global_shared_resources.h"
 #include "chunkserver-common/hdd_utils.h"
+#include "chunkserver-common/subfolder.h"
 #include "chunkserver/bgjobs.h"
 #include "chunkserver/hddspacemgr.h"
 #include "chunkserver/io_buffers.h"
@@ -37,6 +41,7 @@
 #include "common/datapack.h"
 #include "errors/leil_error_codes.h"
 #include "protocol/cltocs.h"
+#include "unittests/TemporaryDirectory.h"
 
 namespace {
 
@@ -298,12 +303,17 @@ public:
 		return attributesStatus;
 	}
 
-	int unlinkChunk(IChunk * /*chunk*/) override { return SAUNAFS_STATUS_OK; }
+	int unlinkChunk(IChunk *chunk) override {
+		unlinkedVersions.push_back(chunk->version());
+		return SAUNAFS_STATUS_OK;
+	}
 
 	/// What reading a part's file attributes returns.
 	int attributesStatus = SAUNAFS_STATUS_OK;
 	/// The read finds the files gone, and the last disk scan ends while it runs.
 	bool lastScanEndsDuringRead = false;
+	/// The versions of the parts whose files were unlinked, in order.
+	std::vector<uint32_t> unlinkedVersions;
 };
 
 TEST(WriteSessionOpenTests, SessionAtAnotherVersionThanThePartJoinsNoLock) {
@@ -335,6 +345,45 @@ TEST(WriteSessionOpenTests, SessionAtAnotherVersionThanThePartJoinsNoLock) {
 
 	part = hddChunkFindAndLock(chunkId, type);
 	ASSERT_NE(part, ChunkNotFound);
+	hddDeleteChunkFromRegistry(part);
+}
+
+// A version change renames a part's files while the scan may still be listing
+// their folder, and the listing can then return the new name of a part that is
+// already registered. The scan must not take the part's own current
+// file for a leftover; an older version's file is still removed.
+TEST(DiskScanTests, ScanKeepsThePartsOwnCurrentFile) {
+	TemporaryDirectory temp("/tmp", "disk_scan_current_file");
+	const disk::Configuration config(temp.name() + "/");
+	InMemoryPartsDisk disk(config);
+	const auto type = ChunkPartType();
+	constexpr uint64_t chunkId = 0x1342;
+	std::filesystem::create_directory(disk.metaPath() +
+	                                  Subfolder::getSubfolderNameGivenChunkId(chunkId));
+
+	auto *part =
+	    hddChunkFindOrCreatePlusLock(&disk, chunkId, type, disk::ChunkGetMode::kCreateOnly);
+	ASSERT_NE(part, ChunkNotFound);
+	part->setVersion(2);
+	disk.chunks().insert(part);
+	const std::string currentFile = part->fullMetaFilename();
+	hddChunkRelease(part);
+
+	const std::string currentSuffix = "_00000002.met";
+	ASSERT_EQ(currentFile.substr(currentFile.size() - currentSuffix.size()), currentSuffix);
+	const std::string olderFile =
+	    currentFile.substr(0, currentFile.size() - currentSuffix.size()) + "_00000001.met";
+	std::ofstream(currentFile).put('\0');
+	std::ofstream(olderFile).put('\0');
+
+	hddDiskScan(&disk, static_cast<uint32_t>(time(nullptr)));
+
+	// Only the older version's files are removed.
+	EXPECT_EQ(disk.unlinkedVersions, std::vector<uint32_t>{1});
+
+	part = hddChunkFindAndLock(chunkId, type);
+	ASSERT_EQ(part, disk.chunks().chunkToTest());
+	EXPECT_EQ(part->version(), 2U);
 	hddDeleteChunkFromRegistry(part);
 }
 

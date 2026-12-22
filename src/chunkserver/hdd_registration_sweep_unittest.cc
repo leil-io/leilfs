@@ -527,6 +527,54 @@ TEST_F(RegistrationDiskScanCopyTests, TruncateRefusesToGrowASlicePartPastItsMaxi
 	}
 }
 
+// A part whose data file is not a whole number of blocks is corrupt: reading
+// its attributes says there is no such chunk. The chunkserver reports it
+// damaged, and the master marks the copy invalid and deletes it, at any
+// version. Nothing else removes the part's files.
+TEST_F(RegistrationDiskScanCopyTests, MastersDeleteRemovesACorruptPartReportedDamaged) {
+	IDisk *disk = addDisk("disk");
+	const auto files = writeCopy(disk, 1);
+	std::filesystem::resize_file(files.data, SFSBLOCKSIZE / 2);
+	scan(disk);
+	ASSERT_EQ(std::make_pair(disk, 1U), copyInUse());
+	{
+		std::lock_guard masterReportsLockGuard(gMasterReportsLock);
+		gDamagedChunks.clear();
+	}
+
+	EXPECT_EQ(nullptr, hddChunkFindAndLock(kChunkId, ChunkPartType()));
+	{
+		std::lock_guard masterReportsLockGuard(gMasterReportsLock);
+		ASSERT_EQ(1U, gDamagedChunks.size());
+		EXPECT_EQ(kChunkId, gDamagedChunks.front().id);
+		gDamagedChunks.clear();
+	}
+
+	hddInternalDelete(kChunkId, 0, ChunkPartType());
+
+	EXPECT_FALSE(std::filesystem::exists(files.meta));
+	EXPECT_FALSE(std::filesystem::exists(files.data));
+}
+
+// After a restart the scan registers a corrupt part again, and the master,
+// which raised the chunk's version when the part was reported damaged, deletes
+// it as an outdated copy.
+TEST_F(RegistrationDiskScanCopyTests, MastersDeleteRemovesARescannedCorruptPart) {
+	IDisk *disk = addDisk("disk");
+	const auto files = writeCopy(disk, 1);
+	std::filesystem::resize_file(files.data, SFSBLOCKSIZE / 2);
+	scan(disk);
+	ASSERT_EQ(std::make_pair(disk, 1U), copyInUse());
+
+	hddInternalDelete(kChunkId, 0, ChunkPartType());
+
+	EXPECT_EQ(nullptr, copyInUse().first);
+	EXPECT_FALSE(std::filesystem::exists(files.meta));
+	EXPECT_FALSE(std::filesystem::exists(files.data));
+	std::lock_guard masterReportsLockGuard(gMasterReportsLock);
+	gDamagedChunks.clear();
+}
+
 class RegistrationSweepTrackingTests : public RegistrationSweepTests {
 protected:
 	void SetUp() override {

@@ -157,6 +157,10 @@ int loadPlugins();
 int hddLateInit();
 int hddInit();
 
+/// Scans \p disk for chunk files and registers the parts it finds. Runs in
+/// the disk's scan thread while the chunkserver serves requests.
+void hddDiskScan(IDisk *disk, uint32_t beginTime);
+
 // Chunk low-level operations
 // The following functions shouldn't be used, unless for specific implementation
 // i.e. \see ChunkFileCreator
