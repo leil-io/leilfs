@@ -162,6 +162,16 @@ int matocsserv_send_createchunk(matocsserventry *eptr, uint64_t chunkid, ChunkPa
 int matocsserv_send_chunklock(matocsserventry *eptr, uint64_t chunkId, uint32_t chunkVersion,
                               ChunkPartType chunkType, bool needsLock, bool &sentChunkLock);
 int matocsserv_send_chunkunlock(matocsserventry *eptr, uint64_t chunkId, ChunkPartType chunkType);
+
+/// Tells whether a release request for an unused chunk lock can reach the chunkserver: its
+/// connection is not closing and it knows the command.
+bool matocsserv_can_release_unused_chunk_lock(const matocsserventry *eptr);
+
+/// Asks the chunkserver to release the part's lock if no write session uses it; nothing is sent
+/// to a chunkserver too old to know the command.
+void matocsserv_send_release_unused_chunk_lock(matocsserventry *eptr, uint64_t chunkId,
+                                               uint32_t chunkVersion, ChunkPartType chunkType,
+                                               uint32_t lockId);
 int matocsserv_send_setchunkversion(matocsserventry *eptr, uint64_t chunkId, uint32_t newVersion,
                                     uint32_t chunkVersion, ChunkPartType chunkType, bool needsLock,
                                     bool &sentChunkLock);
@@ -184,3 +194,7 @@ csdbentry *matocsserv_get_csdb(matocsserventry* eptr);
 matocsserventry *matocsserv_test_connection(csdbentry *entry, uint32_t ip, uint16_t port,
                                             uint32_t version);
 void matocsserv_test_connection_free(matocsserventry *eptr);
+
+/// The number of packets of @p type queued for the chunkserver of a test connection, so a test
+/// can tell whether a command was sent.
+size_t matocsserv_test_queued_packets(matocsserventry *eptr, uint32_t type);

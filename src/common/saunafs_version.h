@@ -67,3 +67,7 @@ constexpr uint32_t kFirstVersionWithMaintenanceFence = saunafsVersion(5, 13, 0);
 constexpr uint32_t kFirstVersionWithChunkLocationQuery = saunafsVersion(5, 13, 0);
 /// Gates the list of metadata servers a mount may move its session to.
 constexpr uint32_t kFirstVersionWithClientFailover = saunafsVersion(5, 13, 0);
+
+/// Gates the request to release a chunk lock no write session uses; an older chunkserver drops the
+/// connection on a command it does not know.
+constexpr uint32_t kFirstVersionWithUnusedChunkLockRelease = saunafsVersion(5, 14, 0);
