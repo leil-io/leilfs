@@ -202,6 +202,15 @@ void matocsserv_test_connection_free(matocsserventry *eptr) {
 	delete eptr;
 }
 
+size_t matocsserv_test_queued_packets(matocsserventry *eptr, uint32_t type) {
+	return std::ranges::count_if(eptr->outputPackets, [type](const auto &queued) {
+		const uint8_t *data = queued.packet.data();
+		uint32_t queuedType = 0;
+		get32bit(&data, queuedType);
+		return queuedType == type;
+	});
+}
+
 bool matocsserv_sorted_servers_need_refresh() {
 	return gSortedServersNeedsRefresh;
 }
@@ -910,6 +919,17 @@ void matocsserv_got_chunklock_status(matocsserventry *eptr, const std::vector<ui
 	}
 }
 
+void matocsserv_got_unused_lock_release(matocsserventry *eptr, const std::vector<uint8_t> &data) {
+	uint64_t chunkId = 0;
+	ChunkPartType chunkType = slice_traits::standard::ChunkPartType();
+	uint32_t chunkVersion = 0;
+	uint32_t lockId = 0;
+	uint8_t result = 0;
+	cstoma::releaseUnusedChunkLock::deserialize(data, chunkId, chunkType, chunkVersion, lockId,
+	                                            result);
+	chunk_got_unused_lock_release(eptr, chunkId, chunkVersion, chunkType, lockId, result);
+}
+
 void matocsserv_got_writeend_status(matocsserventry *eptr, const std::vector<uint8_t> &data) {
 	uint64_t chunkId;
 	ChunkPartType chunkType = slice_traits::standard::ChunkPartType();
@@ -938,6 +958,20 @@ int matocsserv_send_chunkunlock(matocsserventry *eptr, uint64_t chunkId, ChunkPa
 		// For older chunkservers, we don't send chunk unlock packet, as they don't support it.
 	}
 	return 0;
+}
+
+bool matocsserv_can_release_unused_chunk_lock(const matocsserventry *eptr) {
+	return eptr->mode != ChunkserverConnectionMode::KILL &&
+	       eptr->version >= kFirstVersionWithUnusedChunkLockRelease;
+}
+
+void matocsserv_send_release_unused_chunk_lock(matocsserventry *eptr, uint64_t chunkId,
+                                               uint32_t chunkVersion, ChunkPartType chunkType,
+                                               uint32_t lockId) {
+	if (!matocsserv_can_release_unused_chunk_lock(eptr)) { return; }
+	eptr->outputPackets.emplace_back();
+	matocs::releaseUnusedChunkLock::serialize(eptr->outputPackets.back().packet, chunkId, chunkType,
+	                                          chunkVersion, lockId);
 }
 
 int matocsserv_send_setchunkversion(matocsserventry *eptr, uint64_t chunkId, uint32_t newVersion,
@@ -1494,6 +1528,9 @@ void matocsserv_gotpacket(matocsserventry *eptr, PacketHeader header, const Mess
 			break;
 		case SAU_CSTOMA_WRITE_END_STATUS:
 			matocsserv_got_writeend_status(eptr, data);
+			break;
+		case SAU_CSTOMA_RELEASE_UNUSED_CHUNK_LOCK:
+			matocsserv_got_unused_lock_release(eptr, data);
 			break;
 		case SAU_CSTOMA_SET_VERSION:
 			matocsserv_got_setchunkversion_status(eptr, data);

@@ -16,6 +16,7 @@ CHUNKSERVERS=3 \
 	MASTER_CUSTOM_GOALS="10 ec21: \$ec(2,1)" \
 	MASTER_EXTRA_CONFIG="OPERATIONS_DELAY_INIT = 0|OPERATIONS_DELAY_DISCONNECT = 0|AUTO_RECOVERY = 1" \
 	setup_local_empty_saunafs info
+source "${SOURCE_DIR}/tests/tools/chunk_lock_helpers.sh"
 
 # Slow disks keep the last part of a write flushing for a few seconds after the client is done,
 # and the hold file slows every flush to a block every 5 seconds for as long as it exists. A held
@@ -45,15 +46,6 @@ hold_flushes() {
 
 release_flushes() {
 	rm -f "${hold_file}"
-}
-
-chunkserver_log() {
-	cat "${TEMP_DIR}/chunkserver_$1.log" 2>/dev/null
-}
-
-# "<id>_<version>" of the file's first chunk, as its chunk files are named on the chunkservers
-first_chunk_and_version_of() {
-	saunafs fileinfo "$1" | awk '/chunk 0:/{print $3}'
 }
 
 # Size of the data file of chunk part "<id>_<version>" on a chunkserver, empty without one
@@ -99,14 +91,6 @@ writer_still_running_for() {
 	done
 }
 
-# Waits for the background writer $1 and checks it succeeded
-wait_for_writer_success() {
-	local status=0
-	assert_success wait_for "! kill -0 $1 2>/dev/null" '60 seconds'
-	wait "$1" || status=$?
-	assert_equals 0 "${status}"
-}
-
 # Writes the first half of file<n> and holds its flush once the client is done, then kills and
 # restarts the master. Fails, to be tried again with a new file, unless every part still had
 # enough of the flush left, under the hold, to outlast the restart and the second write's wait.
@@ -121,7 +105,7 @@ kill_master_during_flush() {
 
 	# The client's unlock is in the changelog, so the next master finds the chunk unlocked and
 	# only the held session can keep the next write back
-	assert_eventually "grep -q 'UNLOCK($((16#${chunk%%_*})))' '${info[master_data_path]}/changelog.sfs'"
+	assert_eventually "chunk_unlock_in_changelog ${chunk%%_*}"
 	assert_success saunafs_master_daemon kill
 	assert_success saunafs_master_daemon start
 	saunafs_wait_for_all_ready_chunkservers
@@ -153,7 +137,7 @@ writer_still_running_for "${writer}" 15 "the second write"
 assert_success all_parts_flushing "${chunk_a}" $((half / 2))
 
 release_flushes
-wait_for_writer_success "${writer}"
+wait_for_writer_success "${writer}" '60 seconds'
 
 ### Third write: overwrites the first half, and is refused while the second write's flush is held
 
@@ -182,7 +166,7 @@ writer_still_running_for "${writer}" 10 "the third write"
 assert_less_than "${locked_before}" "$(grep -c 'Chunk locked' /var/log/syslog || true)"
 
 release_flushes
-wait_for_writer_success "${writer}"
+wait_for_writer_success "${writer}" '60 seconds'
 
 ### Final checks
 
