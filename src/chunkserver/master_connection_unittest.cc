@@ -42,6 +42,7 @@
 #include "chunkserver/bgjobs.h"
 #include "chunkserver/hddspacemgr.h"
 #include "chunkserver/master_connection.h"
+#include "chunkserver/master_connection_test_fixture.h"
 #include "chunkserver/masterconn.h"
 #include "common/chunk_version_with_todel_flag.h"
 #include "common/slice_traits.h"
@@ -976,17 +977,12 @@ TEST(MasterConnectionTests, IdentityTrackingStartsBeforeTheFirstFenceAndPairsCom
 	EXPECT_TRUE(fence->trackingEnabled());
 }
 
-class MasterConnOutputQueueTests : public testing::Test {
+class MasterConnOutputQueueTests : public MasterConnTestFixture {
 protected:
 	MasterConn masterConn_{"", "", "", std::shared_ptr<MasterJobPool>{},
 	                       std::shared_ptr<MasterJobPool>{}};
 
-	MessageBuffer popNextPacket() {
-		auto &packets = masterConn_.nextOutputPacketQueue();
-		auto packet = std::move(packets.front().packet);
-		packets.pop();
-		return packet;
-	}
+	MessageBuffer popNextPacket() { return pop(masterConn_); }
 
 	void markOrdinaryHeadPartiallySent() { masterConn_.outputPackets_.front().bytesSent = 1; }
 
@@ -1264,6 +1260,7 @@ protected:
 	struct QueryReply {
 		std::vector<ChunkWithVersionAndType> found;
 		std::vector<ChunkWithType> busy;
+		uint8_t discoveryReady = 0;
 	};
 
 	QueryReply decode(const MessageBuffer &response,
@@ -1271,7 +1268,8 @@ protected:
 		uint64_t generation = 0;
 		std::vector<uint64_t> ids;
 		QueryReply reply;
-		cstoma::queryChunks::deserialize(response, generation, ids, reply.found, reply.busy);
+		cstoma::queryChunks::deserialize(response, generation, ids, reply.found, reply.busy,
+		                                 reply.discoveryReady);
 		EXPECT_EQ(generation, kGeneration);
 		EXPECT_EQ(ids, expectedIds);
 		return reply;
@@ -1365,9 +1363,7 @@ TEST_F(MasterConnQueryTests, ReleasedPartReportsItsFreshVersionOnRetry) {
 
 }  // namespace
 
-// A peer that takes the inventory gets the reply it always got. A metadata server that asked
-// for the identity asks instead of taking an inventory, so its reply also says whether the
-// startup scan had ended: while it runs, a part that is not found may only not be read yet.
+// Identity replies distinguish an unscanned miss from a completed scan.
 TEST_F(MasterConnQueryTests, ReplyToAnIdentityServerSaysWhetherTheStartupScanHadEnded) {
 	const auto scanEndedInReply = [&] {
 		uint64_t generation = 0;
@@ -1381,7 +1377,7 @@ TEST_F(MasterConnQueryTests, ReplyToAnIdentityServerSaysWhetherTheStartupScanHad
 		return scanEnded;
 	};
 
-	// The existing reply, also while a scan runs: its form does not change.
+	// Inventory peers also return an empty result while scanning.
 	gScansInProgress.store(1);
 	EXPECT_TRUE(found(query()).empty());
 
@@ -1389,4 +1385,29 @@ TEST_F(MasterConnQueryTests, ReplyToAnIdentityServerSaysWhetherTheStartupScanHad
 	EXPECT_EQ(scanEndedInReply(), 0);
 	gScansInProgress.store(0);
 	EXPECT_EQ(scanEndedInReply(), 1);
+}
+
+// Both inventory and identity connections must distinguish an unscanned miss.
+TEST_F(MasterConnQueryTests, BothBackendsReceiveScanReadiness) {
+	for (const bool sendInventory : {true, false}) {
+		masterConn_.setSendInventory(sendInventory);
+		gScansInProgress.store(1);
+		const auto scanning = decode(query());
+		EXPECT_TRUE(scanning.found.empty());
+		EXPECT_EQ(scanning.discoveryReady, 0);
+		gScansInProgress.store(0);
+		const auto completed = decode(query());
+		EXPECT_TRUE(completed.found.empty());
+		EXPECT_EQ(completed.discoveryReady, 1);
+	}
+}
+
+TEST_F(MasterConnQueryTests, AvailablePartsRemainVisibleWhileScanning) {
+	ASSERT_NE(addPart(ChunkState::Available), nullptr);
+	gScansInProgress.store(1);
+	const auto reply = decode(query());
+	gScansInProgress.store(0);
+	ASSERT_EQ(reply.found.size(), 1U);
+	EXPECT_EQ(reply.found.front(), ChunkWithVersionAndType(kChunkId, kVersion, ChunkPartType()));
+	EXPECT_EQ(reply.discoveryReady, 0);
 }
