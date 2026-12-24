@@ -21,6 +21,7 @@
 #include "common/platform.h"
 
 #include <fcntl.h>
+#include <string>
 
 #include "mount/client_common.h"
 #include "mount/special_inode.h"
@@ -141,7 +142,15 @@ static void open(const Context &ctx, FileInfo *fi) {
 		throw RequestException(SAUNAFS_ERROR_EACCES);
 	}
 	gMountInfo.buildMountInfoStr();
-	char *buff = strdup(gMountInfo.getMountInfoStr().c_str());
+	std::string content = gMountInfo.getMountInfoStr();
+#ifdef _WIN32
+	// The user and group the mount acts as for the program that opens the file. The options are not
+	// enough to know them: without sfsuid and sfsgid they depend on the Windows user, and the
+	// exports of the master can replace them. The tools read them, see read_mount_user there.
+	content += "CALLER_UID: " + std::to_string(ctx.uid) + "\n";
+	content += "CALLER_GID: " + std::to_string(ctx.gid) + "\n";
+#endif
+	char *buff = strdup(content.c_str());
 	fi->fh = reinterpret_cast<uintptr_t>(buff);
 	fi->direct_io = 1;
 	fi->keep_cache = 0;
