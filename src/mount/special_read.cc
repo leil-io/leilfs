@@ -218,9 +218,8 @@ static std::vector<uint8_t> read(const Context &ctx,
 		printDebugReadInfo(ctx, SPECIAL_INODE_PATH_BY_INODE, size, off);
 	}
 
-	auto entry = reinterpret_cast<PidPathEntry *>(fi->fh);
-	uint32_t ssize = entry ? entry->path.size() : 0;
-	const uint8_t *buff = entry ? reinterpret_cast<const uint8_t *>(entry->path.data()) : nullptr;
+	auto path = reinterpret_cast<const std::string *>(fi->fh);
+	const size_t ssize = path ? path->size() : 0;
 	if (off >= static_cast<off_t>(ssize)) {
 		printReadOplogNoData(ctx,
 		                    SPECIAL_INODE_PATH_BY_INODE,
@@ -228,13 +227,14 @@ static std::vector<uint8_t> read(const Context &ctx,
 		                    (uint64_t)off);
 		return std::vector<uint8_t>();
 	} else {
-		const uint8_t *data = reinterpret_cast<const uint8_t*>(buff);
+		const uint8_t *data = reinterpret_cast<const uint8_t *>(path->data()) + off;
+		const size_t length = std::min(size, ssize - static_cast<size_t>(off));
 		printReadOplogOk(ctx,
 		                SPECIAL_INODE_PATH_BY_INODE,
 		                (uint64_t)size,
 		                (uint64_t)off,
-		                (unsigned long int)size);
-		return std::vector<uint8_t>(data, data + ssize);
+		                (unsigned long int)length);
+		return std::vector<uint8_t>(data, data + length);
 	}
 }
 } // InodePathByInode

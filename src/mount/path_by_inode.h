@@ -21,19 +21,24 @@
 
 #include "common/type_defs.h"
 
+#include <map>
 #include <mutex>
 #include <string>
-
-struct PidPathEntry {
-	pid_t pid;
-	std::string path;
-	bool operator<(const PidPathEntry &other) const { return pid < other.pid; }
-};
+#include <thread>
 
 struct InodePathInfo {
-	// This will store for each PID for a path by inode request, how many times that path was
-	// requested This helps to manage multiple requests triggered from same PID
-	std::map<PidPathEntry, uint64_t> contextPidToPath;
+#ifdef _WIN32
+	// WinFsp's open looks the path up in the same thread. The process cannot be used: a file
+	// server, such as the one of WSL2, opens the files of many programs at the same time.
+	using Requester = std::thread::id;
+	static Requester requester(pid_t /*pid*/) { return std::this_thread::get_id(); }
+#else
+	using Requester = pid_t;
+	static Requester requester(pid_t pid) { return pid; }
+#endif
+
+	// Path found by the last lookup of each requester, taken by its next open
+	std::map<Requester, std::string> lastPath;
 	std::mutex mtx;
 };
 
