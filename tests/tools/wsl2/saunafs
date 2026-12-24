@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Runs the Windows saunafs tool in place of the Linux one, which cannot work on a drvfs mount
+# under WSL2: .masterinfo points to the client's proxy on the Windows loopback address, which
+# WSL2 does not share, and the inode numbers drvfs reports are not those of the filesystem.
+set -o pipefail
+# Without /dev/null the Windows program would consume the standard input of the calling script.
+saunafs.exe "$@" < /dev/null | tr -d '\r'
