@@ -50,13 +50,13 @@ static int append_file(const char *fname, const char *afname) {
 	MessageBuffer request, response;
 	mode_t dmode, smode;
 
-	int fd;
-	fd = open_master_conn(fname, &inode, &dmode, true);
-	if (fd < 0) {
+	if (open_master_conn(fname, &inode, &dmode, true) < 0) {
 		return -1;
 	}
 
-	if (open_master_conn(afname, &ainode, &smode, true) < 0) {
+	// Opening a connection replaces the previous one, so only the last one can be used
+	int fd = open_master_conn(afname, &ainode, &smode, true);
+	if (fd < 0) {
 		return -1;
 	}
 
