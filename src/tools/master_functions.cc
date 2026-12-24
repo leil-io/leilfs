@@ -56,9 +56,6 @@ struct master_info_t {
 };
 
 static thread_local int gCurrentMaster = -1;
-#ifdef _WIN32
-static int kMaxMasterRetries = 5;
-#endif
 
 static int master_register(int rfd, uint32_t cuid) {
 	MessageBuffer request, response;
@@ -131,19 +128,36 @@ static int read_master_info(const char *name, master_info_t *info) {
 	saunafs_stat_t stb;
 	int sd;
 
+#ifdef _WIN32
+	// Open the file by its name instead of using stat, which looks for it in the list of files of
+	// the folder. Windows remembers that list for one or two seconds after something reads it, and
+	// .masterinfo is not in it because it is hidden.
+	sd = _wopen(utf8_to_wstring(name).c_str(), _O_RDONLY | _O_BINARY);
+	if (sd < 0) { return -1; }
+	if (_fstat64(sd, &stb) < 0) {
+		close(sd);
+		return -1;
+	}
+#else
 	if (stat_portable(name, &stb) < 0) { return -1; }
+#endif
 
 	if ((stb.st_ino != SPECIAL_INODE_MASTERINFO &&
 	     !contains_master_info_name_end(name)) ||
 	    stb.st_nlink != 1 || stb.st_uid != 0 || stb.st_gid != 0 ||
 	    stb.st_size != kMasterInfoSize) {
+#ifdef _WIN32
+		close(sd);
+#endif
 		return -1;
 	}
 
+#ifndef _WIN32
 	sd = open(name, O_RDONLY);
 	if (sd < 0) {
 		return -2;
 	}
+#endif
 
 	if (read(sd, buffer, kMasterInfoSize) != kMasterInfoSize) {
 		close(sd);
@@ -274,7 +288,6 @@ int open_master_conn(const char *name, inode_t *inode, mode_t *mode, [[maybe_unu
 
 	std::string name_to_use = std::string(name);
 #ifdef _WIN32
-	int master_conn_retries = 0;
 	if (name_to_use.back() == '\\' || name_to_use.back() == '/' || name_to_use.back() == '"') {
 		name_to_use.pop_back();
 	}
@@ -408,6 +421,11 @@ int open_master_conn(const char *name, inode_t *inode, mode_t *mode, [[maybe_unu
 			printf("%s: not SaunaFS object\n", name);
 			return -1;
 		}
+		// The parent of the drive's root ("X:\" or "X:\.") is the root itself: stop there
+		if (rpath[3] == '\0' || (rpath[3] == '.' && rpath[4] == '\0')) {
+			printf("%s: not SaunaFS object\n", name);
+			return -1;
+		}
 #else
 		if (rpath[0] != '/' || rpath[1] == '\0') {
 			printf("%s: not SaunaFS object\n", name);
@@ -419,14 +437,6 @@ int open_master_conn(const char *name, inode_t *inode, mode_t *mode, [[maybe_unu
 			printf("%s: (%s) stat error: %s\n", name, rpath, strerror(errno));
 			return -1;
 		}
-
-#ifdef _WIN32
-		if (master_conn_retries++ > kMaxMasterRetries) {
-			printf("%s: exceeded master connection max retries: not SaunaFS object\n", name);
-			return -1;
-		}
-		sleep(master_conn_retries);
-#endif
 	}
 	return -1;
 }
