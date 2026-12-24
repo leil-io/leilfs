@@ -104,6 +104,12 @@ public:
 	                                                const kv::KeySelector &end,
 	                                                int limit = kv::kDefaultGetRangeLimit) override;
 
+	/// Reads the bounded range in descending key order.
+	/// @see kv::IReadOnlyTransaction::getRangeReverseAsync
+	std::unique_ptr<kv::IRangeFuture> getRangeReverseAsync(
+	    const kv::KeySelector &start, const kv::KeySelector &end,
+	    int limit = kv::kDefaultGetRangeLimit) override;
+
 	/// Sets a value for a given key.
 	/// @param key The key to set the value for.
 	/// @param value The value to set for the key.

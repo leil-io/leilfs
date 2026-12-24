@@ -56,6 +56,12 @@ std::unique_ptr<kv::IRangeFuture> FDBTransaction::getRangeAsync(const kv::KeySel
 	return tr_.getRangeAsync(start, end, limit);
 }
 
+std::unique_ptr<kv::IRangeFuture> FDBTransaction::getRangeReverseAsync(const kv::KeySelector &start,
+                                                                       const kv::KeySelector &end,
+                                                                       int limit) {
+	return tr_.getRangeAsync(start, end, limit, 0, false, true);
+}
+
 void FDBTransaction::set(const kv::Key &key, const kv::Value &value) {
 	tr_.set(key, value);
 	mutationCount_++;

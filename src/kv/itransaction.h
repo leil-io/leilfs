@@ -24,6 +24,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 
 #include "kv/kv_types.h"
 
@@ -131,6 +132,15 @@ public:
 	virtual std::unique_ptr<IRangeFuture> getRangeAsync(const KeySelector &start,
 	                                                    const KeySelector &end,
 	                                                    int limit = kDefaultGetRangeLimit) = 0;
+
+	/// Reads the bounded range in descending key order, with the same conflict and error
+	/// semantics as getRangeAsync. Unsupported backends throw, never emulate an unbounded scan.
+	/// @see IReadOnlyTransaction::getRangeAsync
+	virtual std::unique_ptr<IRangeFuture> getRangeReverseAsync(const KeySelector &,
+	                                                           const KeySelector &,
+	                                                           int = kDefaultGetRangeLimit) {
+		throw std::logic_error("reverse range reads are not supported");
+	}
 
 protected:
 	IReadOnlyTransaction() = default;

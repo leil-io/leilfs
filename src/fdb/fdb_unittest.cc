@@ -2355,3 +2355,189 @@ TEST_F(FDBKVEngineTest, OptionsPersistAcrossOnErrorAndRevertOnReset) {
 	EXPECT_NO_THROW(afterReset->get());  // succeeds only because the limit reverted
 	EXPECT_EQ(reused.state(), TransactionState::kActive);
 }
+
+// ---------------------------------------------------------------------------
+// Descending range reads (getRangeReverseAsync)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Every key of the descending range tests starts with this root; each test clears it.
+constexpr std::string_view kReverseRoot = "fdb_unittest_reverse_";
+
+/// A key of the range under test: the keys that start with the root and "b/".
+kv::Key reverseRangeKey(std::string_view name) {
+	return kv::toBytes(std::string(kReverseRoot) + "b/" + std::string(name));
+}
+
+/// The neighboring ranges: one key sorting just before the range under test, one just after.
+kv::Key keyBelowReverseRange() { return kv::toBytes(std::string(kReverseRoot) + "a/9"); }
+kv::Key keyAboveReverseRange() { return kv::toBytes(std::string(kReverseRoot) + "c/0"); }
+
+/// Clears every key under the root, then stores @p keys.
+void resetReverseRangeKeys(fdb::FDBKVEngine &engine, const std::vector<kv::Key> &keys) {
+	const auto root = kv::toBytes(kReverseRoot);
+	auto transaction = engine.createReadWriteTransaction();
+	transaction->removeRange(root, kv::prefixEnd(root));
+	for (const auto &key : keys) { transaction->set(key, kv::toBytes("value")); }
+	ASSERT_TRUE(transaction->commit()) << "Failed to reset the descending range test keys.";
+}
+
+/// Starts a descending read of at most @p limit keys of the range under test.
+std::unique_ptr<kv::IRangeFuture> readRangeTop(kv::IReadOnlyTransaction &transaction,
+                                               int limit = kv::kDefaultGetRangeLimit) {
+	const auto prefix = reverseRangeKey("");
+	return transaction.getRangeReverseAsync(
+	    kv::KeySelector(prefix, true, 0), kv::KeySelector(kv::prefixEnd(prefix), false, 0), limit);
+}
+
+/// The keys of @p result, in the order the read returned them.
+std::vector<kv::Key> keysOf(const kv::GetRangeResult &result) {
+	std::vector<kv::Key> keys;
+	for (const auto &pair : result.getPairs()) { keys.push_back(pair.key); }
+	return keys;
+}
+
+/// The commit code of a reader that a concurrent writer overtakes: 0 when the reader commits,
+/// else the backend's error. The reader reads the highest key of the range under test (limit
+/// one) and @p exactKeys with ordinary reads; the writer stores @p written and commits first.
+int readerCommitCode(fdb::FDBKVEngine &engine, const std::vector<kv::Key> &written,
+                     const std::vector<kv::Key> &exactKeys = {}) {
+	// The reads end before the writer starts, so the writer commits after the reader's read
+	// version. A side write makes the reader's commit go through conflict checking.
+	auto reader = engine.createReadWriteTransaction();
+	int readError = -1;
+	(void)readRangeTop(*reader, 1)->get(&readError);
+	EXPECT_EQ(readError, 0);
+	for (const auto &key : exactKeys) { (void)reader->get(key); }
+	reader->set(kv::toBytes(std::string(kReverseRoot) + "side"), kv::toBytes("side"));
+
+	auto writer = engine.createReadWriteTransaction();
+	for (const auto &key : written) { writer->set(key, kv::toBytes("written")); }
+	EXPECT_TRUE(writer->commit()) << "The concurrent writer must commit first.";
+
+	int commitError = -1;
+	const bool committed = reader->commitAsync()->getResult(&commitError);
+	return committed ? 0 : commitError;
+}
+
+}  // namespace
+
+// A descending read returns the highest keys of its range first, never a key of a neighboring
+// range, and reports more keys when it stopped at its limit.
+TEST_F(FDBKVEngineTest, GetRangeReverseAsyncReturnsTheHighestKeysOfItsRange) {
+	const auto first = reverseRangeKey("1");
+	const auto second = reverseRangeKey("2");
+	const auto third = reverseRangeKey("3");
+	ASSERT_NO_FATAL_FAILURE(resetReverseRangeKeys(
+	    *kvEngine, {keyBelowReverseRange(), first, second, third, keyAboveReverseRange()}));
+
+	// Limit one: the highest key alone, with more below it.
+	{
+		auto transaction = kvEngine->createReadOnlyTransaction();
+		int error = -1;
+		const auto top = readRangeTop(*transaction, 1)->get(&error);
+		ASSERT_EQ(error, 0);
+		EXPECT_EQ(keysOf(top), std::vector<kv::Key>{third});
+		EXPECT_TRUE(top.hasMore());
+	}
+
+	// A limit above the row count returns the whole range, nothing past either end.
+	{
+		auto transaction = kvEngine->createReadOnlyTransaction();
+		int error = -1;
+		const auto all = readRangeTop(*transaction)->get(&error);
+		ASSERT_EQ(error, 0);
+		EXPECT_EQ(keysOf(all), (std::vector<kv::Key>{third, second, first}));
+		EXPECT_FALSE(all.hasMore());
+	}
+
+	// An empty range between stored neighbors reads empty and complete.
+	ASSERT_NO_FATAL_FAILURE(
+	    resetReverseRangeKeys(*kvEngine, {keyBelowReverseRange(), keyAboveReverseRange()}));
+	{
+		auto transaction = kvEngine->createReadOnlyTransaction();
+		int error = -1;
+		const auto none = readRangeTop(*transaction, 1)->get(&error);
+		ASSERT_EQ(error, 0);
+		EXPECT_TRUE(none.getPairs().empty());
+		EXPECT_FALSE(none.hasMore());
+	}
+
+	ASSERT_NO_FATAL_FAILURE(resetReverseRangeKeys(*kvEngine, {}));
+}
+
+// A descending read sees its transaction's uncommitted writes: a key set there is the highest
+// key, and keys removed there are skipped.
+TEST_F(FDBKVEngineTest, GetRangeReverseAsyncReadsItsOwnWrites) {
+	const auto first = reverseRangeKey("1");
+	const auto second = reverseRangeKey("2");
+	const auto own = reverseRangeKey("5");
+	ASSERT_NO_FATAL_FAILURE(resetReverseRangeKeys(
+	    *kvEngine, {keyBelowReverseRange(), first, second, keyAboveReverseRange()}));
+
+	{
+		auto transaction = kvEngine->createReadWriteTransaction();
+		int error = -1;
+
+		// A key set in this transaction tops the stored ones.
+		transaction->set(own, kv::toBytes("own"));
+		const auto withOwn = readRangeTop(*transaction, 1)->get(&error);
+		ASSERT_EQ(error, 0);
+		EXPECT_EQ(keysOf(withOwn), std::vector<kv::Key>{own});
+
+		// With that key and the highest stored key removed here, the next stored key is read.
+		transaction->remove(own);
+		transaction->remove(second);
+		const auto afterRemoval = readRangeTop(*transaction, 1)->get(&error);
+		ASSERT_EQ(error, 0);
+		EXPECT_EQ(keysOf(afterRemoval), std::vector<kv::Key>{first});
+
+		// With the last key removed too, the range is empty here; the neighbors stay out.
+		transaction->remove(first);
+		const auto emptied = readRangeTop(*transaction, 1)->get(&error);
+		ASSERT_EQ(error, 0);
+		EXPECT_TRUE(emptied.getPairs().empty());
+		EXPECT_FALSE(emptied.hasMore());
+	}
+
+	ASSERT_NO_FATAL_FAILURE(resetReverseRangeKeys(*kvEngine, {}));
+}
+
+// A committing reader conflicts with the first key added to an empty range or a new key above
+// its observed maximum. Neighboring ranges remain outside that conflict range. A refused commit
+// reports not_committed (1020).
+TEST_F(FDBKVEngineTest, GetRangeReverseAsyncConflictsWithNewKeysAboveItsResult) {
+	// The first key of an empty range conflicts.
+	ASSERT_NO_FATAL_FAILURE(
+	    resetReverseRangeKeys(*kvEngine, {keyBelowReverseRange(), keyAboveReverseRange()}));
+	EXPECT_EQ(readerCommitCode(*kvEngine, {reverseRangeKey("1")}), kNotCommitted);
+
+	// A key above the highest one read conflicts.
+	ASSERT_NO_FATAL_FAILURE(resetReverseRangeKeys(*kvEngine, {reverseRangeKey("2")}));
+	EXPECT_EQ(readerCommitCode(*kvEngine, {reverseRangeKey("3")}), kNotCommitted);
+
+	// Writes to both neighbors of an empty range commit beside the reader.
+	ASSERT_NO_FATAL_FAILURE(
+	    resetReverseRangeKeys(*kvEngine, {keyBelowReverseRange(), keyAboveReverseRange()}));
+	EXPECT_EQ(readerCommitCode(*kvEngine, {keyBelowReverseRange(), keyAboveReverseRange()}), 0);
+
+	ASSERT_NO_FATAL_FAILURE(resetReverseRangeKeys(*kvEngine, {}));
+}
+
+// A limit-one descending read guards only from the key it returned to the range's end: a key
+// added below that key conflicts only when the reader also read that exact key.
+TEST_F(FDBKVEngineTest, GetRangeReverseAsyncLeavesLowerKeysToExactReads) {
+	const auto highest = reverseRangeKey("5");
+	const auto lower = reverseRangeKey("1");
+
+	// Without the exact read, the lower key commits beside the reader.
+	ASSERT_NO_FATAL_FAILURE(resetReverseRangeKeys(*kvEngine, {highest}));
+	EXPECT_EQ(readerCommitCode(*kvEngine, {lower}), 0);
+
+	// With the exact key read too (absent then), the same write conflicts.
+	ASSERT_NO_FATAL_FAILURE(resetReverseRangeKeys(*kvEngine, {highest}));
+	EXPECT_EQ(readerCommitCode(*kvEngine, {lower}, {lower}), kNotCommitted);
+
+	ASSERT_NO_FATAL_FAILURE(resetReverseRangeKeys(*kvEngine, {}));
+}
