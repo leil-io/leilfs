@@ -1,6 +1,18 @@
+# Runs the given command with all the paths read from the standard input, separated by null
+# characters. Starting a program for each path is slow, above all under WSL2, where saunafs is a
+# Windows program. Windows limits a command line to 32767 characters, hence -s.
+run_on_paths_() {
+	xargs -0 -r -s 30000 "$@"
+}
+
 metadata_print() {
 ( # This function calls cd, so run it in a subshell
 	cd "${1:-.}"
+	# While the Windows client has no master, e.g. just after the master was restarted, it refuses
+	# to list files so that the drive never hangs. Linux waits. Let the client reconnect.
+	if is_windows_system; then
+		assert_eventually 'ls . > /dev/null 2>&1'
+	fi
 if [[ ! ${DISABLE_PRINTING_XATTRS:-} ]]; then
 	assert_program_installed getfattr
 fi
@@ -9,25 +21,21 @@ fi
 	format+=$'mask %A; uid %u; gid %g\n'
 	format+=$'mtime %Y; ctime %Z\n'
 	format+=$'blocks %b; size %s; links %h; device %t,%T\n'
-	find . -type f | sort | while read file; do
-		saunafs fileinfo "$file" | grep -v $'^\t\t' # remove "copy N" and "no valid copies"
+	# remove "copy N" and "no valid copies"
+	find . -type f -print0 | sort -z | run_on_paths_ saunafs fileinfo | sed $'/^\t\t/d'
+	local command
+	for command in getgoal gettrashtime geteattr dirinfo; do
+		find . \( -type f -o -type d \) -print0 | sort -z | run_on_paths_ saunafs "$command"
 	done
-	find . -type f -o -type d | sort | while read file; do
-		saunafs getgoal "$file"
-		saunafs gettrashtime "$file"
-		saunafs geteattr "$file"
-		saunafs dirinfo "$file"
 if [[ ! ${DISABLE_PRINTING_XATTRS:-} ]]; then
-		getfattr -d "$file"
-		getfacl "$file"
-fi
+	for command in 'getfattr -d' getfacl; do
+		find . \( -type f -o -type d \) -print0 | sort -z | run_on_paths_ $command
 	done
+fi
 	find . -type l | sort | while read file; do
 		echo "Link: $file -> $(readlink "$file")"
 	done
-	find . | sort | while read file; do
-		stat -c "$format" "$file"
-	done
+	find . -print0 | sort -z | run_on_paths_ stat -c "$format"
 	if [[ $(stat -c "%i" .) == 1 ]]; then
 		saunafs repquota -a .
 	fi
