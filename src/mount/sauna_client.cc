@@ -999,8 +999,7 @@ EntryParam lookup(Context &ctx, inode_t parent, const char *name) {
 		status = SAUNAFS_STATUS_OK;
 		pathByInodeLength = static_cast<off_t>(fullPath.size());
 		if (ctx.pid > 0) {
-			PidPathEntry entry{ .pid = ctx.pid, .path = fullPath };
-			gInodePathInfo.contextPidToPath[entry]++;
+			gInodePathInfo.lastPath[InodePathInfo::requester(ctx.pid)] = fullPath;
 		}
 		attr[0] = TYPE_FILE;
 		inode = parent;

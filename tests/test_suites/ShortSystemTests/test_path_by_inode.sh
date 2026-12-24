@@ -1,5 +1,11 @@
 source test_suites/TestTemplates/test_path_by_inode.inc
 
+# a process that looked at one of these files gets the right path when it opens another one.
+# test and mapfile, unlike assert_success and cat, run in this same process
+test -e .saunafs_path_by_inode/4
+mapfile -t path_lines < .saunafs_path_by_inode/6
+assert_equals "folder/folder2/file3" "${path_lines[0]}"
+
 assert_success cat .saunafs_path_by_inode/4
 chmod 200 folder/file2
 assert_failure cat .saunafs_path_by_inode/4

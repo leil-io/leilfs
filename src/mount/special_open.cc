@@ -118,10 +118,11 @@ static void open(const Context &ctx, FileInfo *fi) {
 		throw RequestException(SAUNAFS_ERROR_EACCES);
 	}
 
-	PidPathEntry searchEntry{ctx.pid, ""};
-	auto it = gInodePathInfo.contextPidToPath.find(searchEntry);
-	if (it != gInodePathInfo.contextPidToPath.end()) {
-		fi->fh = reinterpret_cast<uintptr_t>(&(it->first));
+	auto it = gInodePathInfo.lastPath.find(InodePathInfo::requester(ctx.pid));
+	if (it != gInodePathInfo.lastPath.end()) {
+		// Owned by the open file, deleted on release
+		fi->fh = reinterpret_cast<uintptr_t>(new std::string(std::move(it->second)));
+		gInodePathInfo.lastPath.erase(it);
 	} else {
 		fi->fh = 0;
 	}
