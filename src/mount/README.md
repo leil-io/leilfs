@@ -349,7 +349,8 @@ Special inode IDs are defined in `common/special_inode_defs.h`. Key files:
 - `.oplog`, `.ophistory` -- operation logs.
 - `.saunafs_tweaks` -- runtime tweak inspection/update surface.
 - `.saunafs_file_by_inode`, `.saunafs_path_by_inode` -- inode helper views.
-- `.saunafs_mount_info` -- mount metadata dump (user/pid/version/options).
+- `.saunafs_mount_info` -- mount metadata dump (user/pid/version/options). On Windows it also has
+  the user and group the mount acts as for the program that opened it, which the tools read.
 
 Dispatch logic is implemented in `special_lookup.cc`, `special_read.cc`,
 `special_write.cc`, and related helpers.

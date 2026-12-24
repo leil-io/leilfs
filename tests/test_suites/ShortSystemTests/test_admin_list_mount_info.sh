@@ -40,7 +40,8 @@ check_mount_infos() {
 	# each mountpoint.
 	for i in $(seq $((session_count-1)) -1 0); do
 		local content
-		content="$(< "${info[mount$i]}/.saunafs_mount_info")"
+		# On Windows the file also names the user the mount acts as for its reader
+		content="$(grep -v '^CALLER_[UG]ID: ' "${info[mount$i]}/.saunafs_mount_info")"
 		# The file doesn't have Session ID, so add it for comparison
 		local session_id=$((i+1))
 		expected_map["$session_id"]="Session ID: $session_id"$'\n'"$content"

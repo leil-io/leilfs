@@ -168,8 +168,6 @@ static void quota_print_rep(const std::string &path, inode_t path_inode,
 static int quota_rep(const std::string &path, std::vector<int> requested_uids,
 					 std::vector<int> requested_gid, bool report_all, bool per_directory_quota) {
 	std::vector<uint8_t> request;
-	uint32_t uid = getUId();
-	uint32_t gid = getGId();
 	uint32_t message_id = 0;
 
 	sassert((requested_uids.size() + requested_gid.size() > 0) ^
@@ -180,6 +178,8 @@ static int quota_rep(const std::string &path, std::vector<int> requested_uids,
 	if (fd < 0) {
 		return -1;
 	}
+	uint32_t uid = getUId();
+	uint32_t gid = getGId();
 	if (!per_directory_quota) {
 		if (check_usage(quota_rep_usage, inode != 1, "Mount root path expected\n")) {
 			return 1;

@@ -28,6 +28,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #ifdef _WIN32
+#include <fstream>
+#include <optional>
+#include <sstream>
+#include <string>
 #include <winsock2.h>
 #include <windows.h>
 #include "common/type_defs.h"
@@ -172,16 +176,35 @@ static int read_master_info(const char *name, master_info_t *info) {
 }
 
 #ifdef _WIN32
+// Reads which user and group the mount acts as for the user running the tool, so that the tools do
+// not act as root. mountRoot ends with a separator. Returns false when they cannot be read.
+static bool read_mount_user(const std::string &mountRoot) {
+	std::ifstream mountInfo(mountRoot + SPECIAL_FILE_NAME_MOUNT_INFO);
+	std::optional<uint32_t> uid;
+	std::optional<uint32_t> gid;
+	std::string line;
+	while (std::getline(mountInfo, line)) {
+		std::istringstream fields(line);
+		std::string name;
+		int64_t value;
+		if (!(fields >> name >> value) || value < 0) { continue; }
+		if (name == "CALLER_UID:") { uid = static_cast<uint32_t>(value); }
+		if (name == "CALLER_GID:") { gid = static_cast<uint32_t>(value); }
+	}
+	if (!uid || !gid) { return false; }
+	gMountUid = *uid;
+	gMountGid = *gid;
+	return true;
+}
+
 int get_inode_by_path(int sd, std::string path, inode_t &inode) {
 	try {
 		uint32_t messageId = 0;
 		inode_t rootInodeParent = 1;
-		uint32_t parentUid = 0;
-		uint32_t parentGid = 0;
 		Attributes attr;
 		MessageBuffer request;
 		cltoma::wholePathLookup::serialize(request, messageId, rootInodeParent,
-		                                   path, parentUid, parentGid);
+		                                   path, gMountUid, gMountGid);
 		MessageBuffer response = ServerConnection::sendAndReceive(
 		    sd, request, SAU_MATOCL_WHOLE_PATH_LOOKUP);
 		PacketVersion packet_version;
@@ -263,21 +286,6 @@ void wsl_to_windows_path(char *rpath, size_t rpath_size) {
 }
 #endif
 
-void get_next_path_iteration(std::string &path) {
-	size_t pos = std::min(path.find_first_of('\\'), path.find_first_of('/'));
-	if (pos != std::string::npos) {
-		path = path.substr(pos + 1);
-		pos = std::min(path.find_first_of('\\'), path.find_first_of('/'));
-		if (pos != std::string::npos) {
-			path = path.substr(pos);
-		} else {
-			path.clear();
-		}
-	} else {
-		path.clear();
-	}
-}
-
 int open_master_conn(const char *name, inode_t *inode, mode_t *mode, [[maybe_unused]] bool needrwfs) {
 	char rpath[PATH_MAX + 1];
 	saunafs_stat_t stb;
@@ -316,13 +324,7 @@ int open_master_conn(const char *name, inode_t *inode, mode_t *mode, [[maybe_unu
 	}
 	*inode = stb.st_ino;
 #ifdef _WIN32
-	std::string lookup_rpath;
-	if (strlen(rpath) > 3) {
-		lookup_rpath = std::string(rpath).substr(2);
-		std::replace(lookup_rpath.begin(), lookup_rpath.end(), '\\', '/');
-	} else {
-		lookup_rpath = "/";
-	}
+	const std::string full_path = rpath;
 #endif
 	if (mode) {
 		*mode = stb.st_mode;
@@ -369,6 +371,16 @@ int open_master_conn(const char *name, inode_t *inode, mode_t *mode, [[maybe_unu
 				return -1;
 			}
 
+#ifdef _WIN32
+			const std::string mount_root(
+			    rpath, strlen(rpath) - strlen(SPECIAL_FILE_NAME_MASTERINFO));
+			if (!read_mount_user(mount_root)) {
+				printf("%s: can't read the user of the mount from '" SPECIAL_FILE_NAME_MOUNT_INFO
+				       "'. If the client is older than this tool, mount the drive again\n", name);
+				return -1;
+			}
+#endif
+
 			if (rpath_inode == *inode) {
 				*inode = SPECIAL_INODE_ROOT;
 			}
@@ -387,19 +399,13 @@ int open_master_conn(const char *name, inode_t *inode, mode_t *mode, [[maybe_unu
 			}
 
 #ifdef _WIN32
-			if (lookup_rpath == "/") {
+			if (full_path.size() <= mount_root.size()) {
 				*inode = SPECIAL_INODE_ROOT;
 			} else {
-				std::string iteration_lookup_rpath = lookup_rpath;
-				int inode_by_path_result = SAUNAFS_ERROR_EPERM;
-				while (!iteration_lookup_rpath.empty() &&
-				       inode_by_path_result != SAUNAFS_STATUS_OK) {
-					inode_by_path_result =
-					    get_inode_by_path(sd, iteration_lookup_rpath, *inode);
-					if (inode_by_path_result != SAUNAFS_STATUS_OK) {
-						get_next_path_iteration(iteration_lookup_rpath);
-					}
-				}
+				// The master looks paths up from the root of the mount
+				std::string lookup_path = full_path.substr(mount_root.size());
+				std::replace(lookup_path.begin(), lookup_path.end(), '\\', '/');
+				int inode_by_path_result = get_inode_by_path(sd, lookup_path, *inode);
 				if (inode_by_path_result != SAUNAFS_STATUS_OK) {
 					printf("%s: can't get inode from path: %s\n", name,
 					       saunafs_error_string(inode_by_path_result));
