@@ -17,6 +17,7 @@ done
 . tools/foundationdb.sh
 . tools/saunafs.sh
 . tools/saunafsXX.sh
+. tools/uraft.sh
 . tools/network.sh
 . tools/permissions.sh
 . tools/random.sh
