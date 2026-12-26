@@ -101,33 +101,47 @@
    # --free-is-write=yes) the free() looks like a write racing the dead
    # thread's own thread_local destructors (e.g. the zonefs_disk compressed
    # I/O scratch buffers). The frames between the TLS free and join vary with
-   # the glibc version, hence the "...".
-   jobpool_stop_tls_teardown_race
+   # the glibc version, hence the "...". Any join() can trim the cache, so no
+   # caller is named: besides JobPool::stop(), mainNetworkThreadTerm(),
+   # hddTerminate() and the stop of the zonefs_disk garbage collector have
+   # been seen.
+   thread_join_tls_teardown_race
    Helgrind:Race
    fun:free
    ...
    fun:_dl_deallocate_tls
    ...
    fun:_ZNSt6thread4joinEv
-   fun:_ZN7JobPool4stopEv*
+}
+
+# THIRD-PARTY LIBRARIES
+
+{
+   # ISA-L picks the implementation of a function for the CPU at the first
+   # call and stores its address in the library, without a lock. Threads that
+   # make their first calls at the same time, e.g. two write workers
+   # computing parity, all store the same address, so the race is harmless.
+   isal_cpu_dispatch
+   Helgrind:Race
+   obj:*/libisal.so*
 }
 
 {
-   # Same false positive as jobpool_stop_tls_teardown_race above (see its
-   # comment for the full explanation), reached via a different, equally
-   # legitimate join(): mainNetworkThreadTerm() joins each NetworkWorkerThread's
-   # own thread directly, and that join's internal __nptl_free_stacks() cache
-   # trim can free the TLS blocks of OTHER, separately-already-exited threads
-   # (e.g. a JobPool worker) that glibc had been retaining in its dead-stack
-   # cache. Only the join() call site differs from the stanza above.
-   network_thread_term_tls_teardown_race
-   Helgrind:Race
-   fun:free
+   # A timed wait that gives up after its group of waiters was already
+   # signalled has consumed a signal it did not want, and sends a replacement:
+   # glibc calls pthread_cond_signal() from inside pthread_cond_clockwait(),
+   # where the waiter does not hold the mutex. Helgrind calls that dubious
+   # when no thread holds the mutex at that moment...
+   cond_timedwait_replacement_signal_mutex_free
+   Helgrind:Dubious
    ...
-   fun:_dl_deallocate_tls
+   fun:__pthread_cond_wait_common
+}
+
+{
+   # ...and a misuse when another thread does.
+   cond_timedwait_replacement_signal_mutex_held
+   Helgrind:Misc
    ...
-   fun:_ZNSt6thread4joinEv
-   fun:_Z21mainNetworkThreadTermv
-   fun:_Z18eventloop_destructv
-   fun:main
+   fun:__pthread_cond_wait_common
 }
