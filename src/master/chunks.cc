@@ -1508,7 +1508,8 @@ static bool chunk_part_needs_side_lock(const ChunkPart &part) {
 /// was sent with locking.
 /// @param chunk A pointer to the chunk to lock.
 /// @param lockParts Whether chunkserver side locks are sent, as the write start's plan decided:
-/// the client was answered on that decision, so a reload in between must not change it.
+/// the plan also decided whether the client's answer waits for the chunkservers, so a reload in
+/// between must change neither.
 /// @param parts The parts the operation was planned for.
 void chunk_lock_operation(Chunk *chunk, bool lockParts,
                           const std::vector<ChunkMutationPlan::Part> &parts) {
@@ -1700,8 +1701,9 @@ std::vector<ChunkMutationPlan::Part> chunk_valid_parts(Chunk *chunk) {
 /// @brief Tells whether a lock operation on the chunk waits for chunkserver replies: some
 /// valid idle part is not being written yet, its chunkserver supports side locks and they are
 /// in use (matocsserv_send_chunklock sends nothing otherwise).
-bool chunk_lock_waits_for_replies(const Chunk *chunk) {
-	return gUseChunkserverSideChunkLock &&
+/// @param sideLocksEnabled Whether side locks were in use when the write start was planned.
+bool chunk_lock_waits_for_replies(const Chunk *chunk, bool sideLocksEnabled) {
+	return sideLocksEnabled &&
 	       std::any_of(chunk->parts.begin(), chunk->parts.end(), chunk_part_needs_side_lock);
 }
 
@@ -1711,14 +1713,21 @@ static uint8_t chunk_plan_file_change(Chunk *chunk, bool quotaExceeded,
                                       Chunk::ChunkOperation inPlaceOperation,
                                       Chunk::ChunkOperation copyOperation,
                                       ChunkMutationPlan &plan) {
+	plan.sideLocksEnabled = gUseChunkserverSideChunkLock;
+
 	if (chunk->fileCount() == 1) {
 		// An unshared chunk can keep its id, but its previous operation must finish first.
 		plan.targetChunkId = chunk->chunkid;
 		if (chunk->operation != Chunk::NONE) { return SAUNAFS_ERROR_CHUNKBUSY; }
 
-		plan.operation = inPlaceOperation == Chunk::NONE
-		                     ? (chunk_lock_waits_for_replies(chunk) ? Chunk::LOCK : Chunk::NONE)
-		                     : inPlaceOperation;
+		plan.operation = inPlaceOperation;
+
+		// A change that keeps the version waits only when some part needs a chunkserver lock.
+		if (inPlaceOperation == Chunk::NONE &&
+		    chunk_lock_waits_for_replies(chunk, plan.sideLocksEnabled)) {
+			plan.operation = Chunk::LOCK;
+		}
+
 		plan.targetVersion = chunk->version + (inPlaceOperation != Chunk::NONE);
 	} else {
 		// A shared chunk keeps its other readers' data, so this reference needs a new id.
@@ -1944,10 +1953,11 @@ bool chunk_mutation_plan_current(const ChunkMutationPlan &plan) {
 		return chunk_planned_live_part(chunk, part) != nullptr;
 	};
 	if (plan.operation == Chunk::LOCK || plan.operation == Chunk::NONE) {
-		// The grant sends chunkserver locks only as the plan decided; a part that stopped being
-		// written since (a write end, a reload) must be decided on again.
+		// The grant sends chunkserver locks only as the plan decided, so a part that stopped being
+		// written since must be decided on again. The option's value is the plan's: a reload counts
+		// from the next write start.
 		const uint8_t lockDecision =
-		    chunk_lock_waits_for_replies(chunk) ? Chunk::LOCK : Chunk::NONE;
+		    chunk_lock_waits_for_replies(chunk, plan.sideLocksEnabled) ? Chunk::LOCK : Chunk::NONE;
 		const auto validCount =
 		    std::count_if(chunk->parts.begin(), chunk->parts.end(),
 		                  [](const ChunkPart &part) { return part.is_valid(); });
