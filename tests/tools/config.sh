@@ -8,6 +8,10 @@ is_windows_system() {
 	grep /proc/version -e [Mm]icrosoft > /dev/null
 }
 
+is_wsl2() {
+	grep /proc/version -e microsoft-standard > /dev/null
+}
+
 get_windows_homepath() {
 	local win_home_directory=$(/mnt/c/Windows/System32/cmd.exe /C "echo %homepath%" | tr -d "\r\n")
 	echo -n "/mnt/c${win_home_directory//\\//}"
@@ -58,6 +62,10 @@ if is_windows_system; then
 	export SAFS_MOUNT_COMMAND="sfsmount.exe"
 	export SAFS_ADMIN_COMMAND="saunafs-admin.exe"
 	export SAFS_SAUNAFS_COMMAND="saunafs.exe"
+	if is_wsl2; then
+		# Make "saunafs" run saunafs.exe, see tools/wsl2/saunafs
+		export PATH="$(readlink -f "$(dirname "${BASH_SOURCE[0]}")")/wsl2:$PATH"
+	fi
 fi
 
 # Quick checks needed to call test_begin and test_fail
