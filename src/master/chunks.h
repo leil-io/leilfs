@@ -218,6 +218,10 @@ struct ChunkMutationPlan {
 	uint8_t goal = 0;
 	/// The new chunk length of a truncate.
 	uint32_t length = 0;
+
+	/// For a grant that keeps the version: whether chunkserver-side locks were on at the plan.
+	bool sideLocksEnabled = false;
+
 	/// A part the operation addresses, by the chunkserver's registry id and address: a plan
 	/// applied after a KV commit outlives the connections it was made on, and a registry id can
 	/// be freed and reused meanwhile, so the address names the server and the id confirms it.

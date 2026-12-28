@@ -47,6 +47,9 @@
 // Check the apply precondition without sending chunkserver commands.
 bool chunk_mutation_plan_current(const ChunkMutationPlan &plan);
 
+// The reload handler of the chunk settings, which the event loop calls in the daemon.
+void chunk_reload();
+
 namespace {
 
 class CacheTestFilesystemOperations : public FilesystemOperationsBase {
@@ -152,7 +155,7 @@ class ChunkserverSideLockPlanTest : public ChunkMutationPlanTest {
 protected:
 	void SetUp() override {
 		// chunk_strinit, run by the base fixture, reads the switch from the configuration
-		std::ofstream(configPath) << "USE_CHUNKSERVER_SIDE_CHUNK_LOCK = 1\n";
+		writeConfig(true);
 		ASSERT_EQ(cfg_load(configPath.c_str(), 0), 0);
 		ASSERT_TRUE(cfg_isdefined("USE_CHUNKSERVER_SIDE_CHUNK_LOCK"));
 		ChunkMutationPlanTest::SetUp();
@@ -167,6 +170,17 @@ protected:
 		gChunkOperations = std::move(previousOperations);
 		cfg_term();
 		std::remove(configPath.c_str());
+	}
+
+	/// Turns chunkserver-side locks on or off in the configuration file and reloads it.
+	void reloadWithSideLocks(bool enabled) {
+		writeConfig(enabled);
+		ASSERT_EQ(cfg_reload(), 0);
+		chunk_reload();
+	}
+
+	void writeConfig(bool sideLocks) {
+		std::ofstream(configPath) << "USE_CHUNKSERVER_SIDE_CHUNK_LOCK = " << sideLocks << "\n";
 	}
 
 	/// Packets of @p type queued for chunkserver @p index.
@@ -644,6 +658,54 @@ TEST_F(ChunkserverSideLockPlanTest, WriteEndBetweenPlanAndApplyInvalidatesANoneP
 	// The client's write end reaches the chunkserver before the renewal applies: the part is
 	// idle again and the grant would leave it without a lock.
 	chunk_got_writeend_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	EXPECT_FALSE(chunk_mutation_plan_current(renewal));
+}
+
+// A KV backend commits a write start between its plan and its run, so a reload can turn the
+// chunkserver-side locks off in between. The write was planned with them on: it sends its lock.
+TEST_F(ChunkserverSideLockPlanTest, AWritePlannedWithSideLocksKeepsThemWhenAReloadTurnsThemOff) {
+	install({{&servers[0], {}}});
+	const auto plan = chunk_plan_modify(17, 77, 1, false, 0);
+	ASSERT_EQ(plan.status, SAUNAFS_STATUS_OK);
+
+	reloadWithSideLocks(false);
+	uint8_t operation = 255;
+	ASSERT_TRUE(chunk_apply_mutation_plan(plan, operation));
+	EXPECT_TRUE(chunk_operation_waits_for_replies(operation));
+	EXPECT_EQ(queued(0, SAU_MATOCS_LOCK_CHUNK), 1U);
+}
+
+// The reverse: a write planned without chunkserver-side locks runs without them, although a reload
+// turned them on before it ran.
+TEST_F(ChunkserverSideLockPlanTest, AWritePlannedWithoutSideLocksRunsWhenAReloadTurnsThemOn) {
+	install({{&servers[0], {}}});
+	reloadWithSideLocks(false);
+	const auto plan = chunk_plan_modify(17, 77, 1, false, 0);
+	ASSERT_EQ(plan.status, SAUNAFS_STATUS_OK);
+
+	reloadWithSideLocks(true);
+	uint8_t operation = 255;
+	ASSERT_TRUE(chunk_apply_mutation_plan(plan, operation));
+	EXPECT_FALSE(chunk_operation_waits_for_replies(operation));
+	EXPECT_EQ(queued(0, SAU_MATOCS_LOCK_CHUNK), 0U);
+}
+
+// A renewal (a second write start under the same lock id) sends no lock command while its part is
+// still locked on its chunkserver. When a write end releases that chunkserver lock before the
+// renewal runs, the renewal is refused, also when a reload turned the locks off meanwhile: it was
+// planned to be protected by a lock that is gone.
+TEST_F(ChunkserverSideLockPlanTest, ARenewalWhosePartLostItsLockIsRefusedAfterAReloadToo) {
+	install({{&servers[0], {}}});
+	const auto grant = chunk_plan_modify(17, 77, 1, false, 0);
+	uint8_t operation = 255;
+	ASSERT_TRUE(chunk_apply_mutation_plan(grant, operation));
+	chunk_got_chunklock_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	const auto renewal = chunk_plan_modify(17, 77, 1, false, 0);
+	ASSERT_EQ(renewal.status, SAUNAFS_STATUS_OK);
+	ASSERT_FALSE(chunk_operation_waits_for_replies(renewal.operation));
+
+	chunk_got_writeend_status(servers[0].eptr, 17, {}, SAUNAFS_STATUS_OK);
+	reloadWithSideLocks(false);
 	EXPECT_FALSE(chunk_mutation_plan_current(renewal));
 }
 
