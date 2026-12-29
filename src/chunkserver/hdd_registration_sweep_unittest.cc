@@ -305,6 +305,18 @@ protected:
 		ASSERT_FALSE(disk->scanThread().joinable());
 	}
 
+	/// Scans a disk again, as after a reload that takes it back; the parts
+	/// the last scan found stay registered.
+	void rescan(IDisk *disk) {
+		{
+			std::lock_guard disksLock(gDisksMutex);
+			ASSERT_EQ(IDisk::ScanState::kWorking, disk->scanState());
+			disk->setScanState(IDisk::ScanState::kNeeded);
+			hddScanScheduled(disk);
+		}
+		scan(disk);
+	}
+
 	struct CopyFiles {
 		std::string meta;
 		std::string data;
@@ -439,6 +451,45 @@ TEST_F(RegistrationDiskScanCopyTests, DeletesBothFilesOfACopyNoNewerThanTheOneIn
 	EXPECT_EQ(0U, listedParts(older));
 }
 
+TEST_F(RegistrationDiskScanCopyTests, DeletesACopyOfTheSameVersionOnAnotherDisk) {
+	IDisk *first = addDisk("first");
+	const auto firstFiles = writeCopy(first, 2);
+	scan(first);
+
+	IDisk *second = addDisk("second");
+	const auto secondFiles = writeCopy(second, 2);
+	scan(second);
+
+	// Only the path tells the duplicate from the copy in use.
+	EXPECT_EQ(std::make_pair(first, 2U), copyInUse());
+	EXPECT_TRUE(std::filesystem::exists(firstFiles.meta));
+	EXPECT_TRUE(std::filesystem::exists(firstFiles.data));
+	EXPECT_FALSE(std::filesystem::exists(secondFiles.meta));
+	EXPECT_FALSE(std::filesystem::exists(secondFiles.data));
+	EXPECT_EQ(1U, listedParts(first));
+	EXPECT_EQ(0U, listedParts(second));
+}
+
+// A version change renames a part's files while the scan may still be listing
+// their folder, and the listing can then return the new name of a part that is
+// already registered. A second scan of the disk meets the same state.
+TEST_F(RegistrationDiskScanCopyTests, KeepsTheCurrentFilesOfTheCopyInUse) {
+	IDisk *disk = addDisk("disk");
+	const auto currentFiles = writeCopy(disk, 2);
+	scan(disk);
+	ASSERT_EQ(std::make_pair(disk, 2U), copyInUse());
+
+	const auto olderFiles = writeCopy(disk, 1);
+	rescan(disk);
+
+	EXPECT_EQ(std::make_pair(disk, 2U), copyInUse());
+	EXPECT_TRUE(std::filesystem::exists(currentFiles.meta));
+	EXPECT_TRUE(std::filesystem::exists(currentFiles.data));
+	EXPECT_FALSE(std::filesystem::exists(olderFiles.meta));
+	EXPECT_FALSE(std::filesystem::exists(olderFiles.data));
+	EXPECT_EQ(1U, listedParts(disk));
+}
+
 TEST_F(RegistrationDiskScanCopyTests, KeepsAReplacedCopyOnAReadOnlyDisk) {
 	IDisk *older = addDisk("older");
 	const auto olderFiles = writeCopy(older, 1);
@@ -525,6 +576,52 @@ TEST_F(RegistrationDiskScanCopyTests, TruncateRefusesToGrowASlicePartPastItsMaxi
 		EXPECT_EQ(nullptr, copyInUse(type, kChunkId + 1).first);
 		EXPECT_FALSE(std::filesystem::exists(filesOf(disk, 1, type, kChunkId + 1).meta));
 	}
+}
+
+// Attribute lookup reports the corrupt part, whose data file is not a whole
+// number of blocks, damaged and removes its files. The subsequent delete, which
+// the master sends for the damaged copy, finds no part.
+TEST_F(RegistrationDiskScanCopyTests, CorruptPartReportedDamagedLeavesNoFiles) {
+	IDisk *disk = addDisk("disk");
+	const auto files = writeCopy(disk, 1);
+	std::filesystem::resize_file(files.data, SFSBLOCKSIZE / 2);
+	scan(disk);
+	ASSERT_EQ(std::make_pair(disk, 1U), copyInUse());
+	{
+		std::lock_guard masterReportsLockGuard(gMasterReportsLock);
+		gDamagedChunks.clear();
+	}
+
+	EXPECT_EQ(nullptr, hddChunkFindAndLock(kChunkId, ChunkPartType()));
+	{
+		std::lock_guard masterReportsLockGuard(gMasterReportsLock);
+		ASSERT_EQ(1U, gDamagedChunks.size());
+		EXPECT_EQ(kChunkId, gDamagedChunks.front().id);
+		gDamagedChunks.clear();
+	}
+
+	hddInternalDelete(kChunkId, 0, ChunkPartType());
+
+	EXPECT_FALSE(std::filesystem::exists(files.meta));
+	EXPECT_FALSE(std::filesystem::exists(files.data));
+}
+
+// Deleting a scanned corrupt part removes its files during attribute lookup,
+// before version checking.
+TEST_F(RegistrationDiskScanCopyTests, DeletingAScannedCorruptPartLeavesNoFiles) {
+	IDisk *disk = addDisk("disk");
+	const auto files = writeCopy(disk, 1);
+	std::filesystem::resize_file(files.data, SFSBLOCKSIZE / 2);
+	scan(disk);
+	ASSERT_EQ(std::make_pair(disk, 1U), copyInUse());
+
+	hddInternalDelete(kChunkId, 0, ChunkPartType());
+
+	EXPECT_EQ(nullptr, copyInUse().first);
+	EXPECT_FALSE(std::filesystem::exists(files.meta));
+	EXPECT_FALSE(std::filesystem::exists(files.data));
+	std::lock_guard masterReportsLockGuard(gMasterReportsLock);
+	gDamagedChunks.clear();
 }
 
 class RegistrationSweepTrackingTests : public RegistrationSweepTests {

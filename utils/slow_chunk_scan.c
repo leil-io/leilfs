@@ -10,8 +10,15 @@
 #include <unistd.h>
 
 typedef DIR *(*opendir_t)(const char *name);
-typedef int (*readdir_r_t)(DIR *dirp, struct dirent *entry, struct dirent **result);
+typedef struct dirent *(*readdir_t)(DIR *dirp);
 typedef int (*closedir_t)(DIR *dirp);
+
+/* With 64-bit file offsets glibc's headers make readdir() refer to readdir64(). */
+#ifdef __USE_FILE_OFFSET64
+#define READDIR_SYMBOL "readdir64"
+#else
+#define READDIR_SYMBOL "readdir"
+#endif
 
 #define MAX_DIR_SCAN 5000
 static pthread_mutex_t data_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -51,8 +58,8 @@ DIR *opendir(const char *name) {
 	return result;
 }
 
-int readdir_r(DIR *dirp, struct dirent *entry, struct dirent **result) {
-	static readdir_r_t _readdir_r = NULL;
+struct dirent *readdir(DIR *dirp) {
+	static readdir_t _readdir = NULL;
 	int i, slow;
 
 	slow = 1;
@@ -68,11 +75,11 @@ int readdir_r(DIR *dirp, struct dirent *entry, struct dirent **result) {
 		sleep(1);
 	}
 
-	if (!_readdir_r) {
-		_readdir_r = (readdir_r_t)dlsym(RTLD_NEXT, "readdir_r");
+	if (!_readdir) {
+		_readdir = (readdir_t)dlsym(RTLD_NEXT, READDIR_SYMBOL);
 	}
 
-	return _readdir_r(dirp, entry, result);
+	return _readdir(dirp);
 }
 
 int closedir(DIR *dirp) {
