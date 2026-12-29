@@ -1,6 +1,5 @@
 USE_RAMDISK=YES \
 	MOUNT_0_EXTRA_CONFIG="sfscachemode=NEVER,sfsreportreservedperiod=1,sfsdirentrycacheto=0" \
-	MASTER_EXTRA_CONFIG="EMPTY_RESERVED_FILES_PERIOD_MSECONDS = 3000" \
 	setup_local_empty_saunafs info
 
 cd "${info[mount0]}"
@@ -108,8 +107,12 @@ assert_failure touch .saunafs_path_by_inode/file
 # check removing a file while still in use and with no
 # trashtime is sending it to the reserved files
 saunafs settrashtime 0 file4
-while true; do echo "Data" >> file4; sleep 1; done &
+exec {file4_fd}>>file4 # keeps the file in use until it is closed below
 rm file4
 assert_failure cat file4
+# the mount reports its open files every second, and the master removes the deleted ones
+# that are not in use anymore. Wait for some reports to check that this one stays
+sleep 4
 assert_success cat .saunafs_path_by_inode/7
 assert_equals "file4 (reserved)" "$(cat .saunafs_path_by_inode/7)"
+exec {file4_fd}>&-

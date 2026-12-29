@@ -20,6 +20,9 @@
 
 #include "common/platform.h"
 
+#include <algorithm>
+#include <cstring>
+
 #include "mount/client_common.h"
 #include "mount/special_inode.h"
 #include "mount/stats.h"
@@ -215,9 +218,8 @@ static std::vector<uint8_t> read(const Context &ctx,
 		printDebugReadInfo(ctx, SPECIAL_INODE_PATH_BY_INODE, size, off);
 	}
 
-	auto entry = reinterpret_cast<PidPathEntry *>(fi->fh);
-	uint32_t ssize = entry ? entry->path.size() : 0;
-	const uint8_t *buff = entry ? reinterpret_cast<const uint8_t *>(entry->path.data()) : nullptr;
+	auto path = reinterpret_cast<const std::string *>(fi->fh);
+	const size_t ssize = path ? path->size() : 0;
 	if (off >= static_cast<off_t>(ssize)) {
 		printReadOplogNoData(ctx,
 		                    SPECIAL_INODE_PATH_BY_INODE,
@@ -225,13 +227,14 @@ static std::vector<uint8_t> read(const Context &ctx,
 		                    (uint64_t)off);
 		return std::vector<uint8_t>();
 	} else {
-		const uint8_t *data = reinterpret_cast<const uint8_t*>(buff);
+		const uint8_t *data = reinterpret_cast<const uint8_t *>(path->data()) + off;
+		const size_t length = std::min(size, ssize - static_cast<size_t>(off));
 		printReadOplogOk(ctx,
 		                SPECIAL_INODE_PATH_BY_INODE,
 		                (uint64_t)size,
 		                (uint64_t)off,
-		                (unsigned long int)size);
-		return std::vector<uint8_t>(data, data + ssize);
+		                (unsigned long int)length);
+		return std::vector<uint8_t>(data, data + length);
 	}
 }
 } // InodePathByInode
@@ -241,16 +244,17 @@ static std::vector<uint8_t> read(const Context &ctx, size_t size, off_t off, Fil
                                  int debug_mode) {
 	std::lock_guard lock(gMountInfoMtx);
 	if (debug_mode) { printDebugReadInfo(ctx, SPECIAL_INODE_MOUNT_INFO, size, off); }
-	uint32_t ssize = strlen(gMountInfo.getMountInfoStr().c_str());
-	uint8_t *buff = reinterpret_cast<uint8_t *>(fi->fh);
+	const char *buff = reinterpret_cast<const char *>(fi->fh);
+	const size_t ssize = buff ? strlen(buff) : 0;
 	if (off >= static_cast<off_t>(ssize)) {
 		printReadOplogNoData(ctx, SPECIAL_INODE_MOUNT_INFO, (uint64_t)size, (uint64_t)off);
 		return std::vector<uint8_t>();
 	} else {
-		const uint8_t *data = reinterpret_cast<const uint8_t *>(buff);
+		const uint8_t *data = reinterpret_cast<const uint8_t *>(buff) + off;
+		const size_t length = std::min(size, ssize - static_cast<size_t>(off));
 		printReadOplogOk(ctx, SPECIAL_INODE_MOUNT_INFO, (uint64_t)size, (uint64_t)off,
-		                 (unsigned long int)size);
-		return std::vector<uint8_t>(data, data + ssize);
+		                 (unsigned long int)length);
+		return std::vector<uint8_t>(data, data + length);
 	}
 }
 }  // InodeMountInfo

@@ -109,9 +109,16 @@ inline bool get_full_path(const char *file_name, char *path_buf) {
 #endif
 }
 
+#ifdef _WIN32
+/// User and group the mount acts as for the user running the tool, set by open_master_conn
+inline uint32_t gMountUid = 0;
+inline uint32_t gMountGid = 0;
+#endif
+
+/// User to send to the master. On Windows call it only after open_master_conn.
 inline uint32_t getUId() {
 #ifdef _WIN32
-	return 0;
+	return gMountUid;
 #else
 	return getuid();
 #endif
@@ -119,7 +126,7 @@ inline uint32_t getUId() {
 
 inline uint32_t getGId() {
 #ifdef _WIN32
-	return 0;
+	return gMountGid;
 #else
 	return getgid();
 #endif
