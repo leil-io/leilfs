@@ -30,7 +30,8 @@ MASTER_EXTRA_CONFIG="ON_DEMAND_CHUNK_QUERY_TIMEOUT_MS = $query_timeout_ms" \
 
 target_dir="${info[mount0]}/target_dir"
 mkdir "$target_dir"
-assert_success saunafs setgoal 1 "$target_dir"
+# One real copy stays below goal 2, so the write still needs discovery.
+assert_success saunafs setgoal 2 "$target_dir"
 target_file="$target_dir/target"
 FILE_SIZE=1M file-generate "$target_file"
 cp "$target_file" "$TEMP_DIR/expected"

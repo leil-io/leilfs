@@ -1,8 +1,20 @@
 timeout_set '3 minutes'
 
-# An unreported copy is returned in a query with either old-format, scanning,
-# or ready evidence. Reads may use it in all cases; only ready evidence may
-# release a deferred write. Hold its inventory to keep these paths deterministic.
+# An unreported copy arrives with old-format, scanning, busy or ready evidence.
+# Once found, it fulfils goal 1. Below goal 2, mutation still needs a ready reply.
+# Hold inventory reports so reads cannot learn the copy through registration.
+
+# @generator
+# _wrapper() {
+#     local goal failed=0
+#     for goal in 1 2; do
+#         @callback@ "QUERY_READINESS_GOAL=${goal}"
+#         if (( status != 0 )); then failed=1; fi
+#     done
+#     status=${failed}
+# }
+# @endgenerator
+
 CHUNKSERVERS=1 \
 	MOUNTS=1 \
 	USE_RAMDISK=YES \
@@ -11,7 +23,7 @@ CHUNKSERVERS=1 \
 	setup_local_empty_saunafs info
 
 mkdir "${info[mount0]}/data"
-assert_success saunafs setgoal 1 "${info[mount0]}/data"
+assert_success saunafs setgoal "${QUERY_READINESS_GOAL}" "${info[mount0]}/data"
 target="${info[mount0]}/data/target"
 FILE_SIZE=1M file-generate "$target"
 cp "$target" "$TEMP_DIR/original"
@@ -47,7 +59,9 @@ for mode in legacy scanning busy ready; do
 	assert_eventually 'test -f "$prefix-held"'
 	assert_eventually_equals 'echo 0' "count_registered_parts '$target'"
 
-	if [[ "$mode" == ready ]]; then
+	write_allowed=0
+	if [[ "${mode}" == ready || ( "${QUERY_READINESS_GOAL}" == 1 && "${mode}" != busy ) ]]; then
+		write_allowed=1
 		assert_success dd if=/dev/zero of="$target" bs=4096 count=1 \
 			conv=notrunc,fsync status=none
 		assert_eventually 'test -f "$prefix-mutation"'
@@ -67,10 +81,14 @@ for mode in legacy scanning busy ready; do
 	assert_success test -f "$prefix-query"
 	touch "$prefix-release"
 	assert_eventually_equals 'echo 1' "count_registered_parts '$target'"
-	if [[ "$mode" != ready ]]; then
+	if (( write_allowed == 0 )); then
 		expect_files_equal "$TEMP_DIR/original" "$target"
 	fi
-	echo "QUERY_READINESS: $mode passed"
+
+	# Each mode starts from identical bytes, including after an allowed write.
+	assert_success dd if="${TEMP_DIR}/original" of="${target}" bs=1M conv=fsync status=none
+	expect_files_equal "${TEMP_DIR}/original" "${target}"
+	echo "QUERY_READINESS: goal=${QUERY_READINESS_GOAL} mode=${mode} passed"
 	saunafs_chunkserver_daemon 0 stop
 	cleanup_readiness_test
 	proxy_pid=''

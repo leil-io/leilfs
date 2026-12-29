@@ -5,12 +5,13 @@ timeout_set '2 minutes'
 
 source "$SOURCE_DIR/tests/tools/ec_truncate_registration.sh"
 ec_truncate_setup
+ec_truncate_stop_data_part
 
 saunafs_master_daemon restart
-assert_eventually_equals 'echo 3' "count_registered_parts '$target_file'"
+assert_eventually_equals 'echo 2' "count_registered_parts '$target_file'"
 
 ec_truncate_trace_mount 0 "$TEMP_DIR/client"
-ec_truncate_start_peer
+ec_truncate_start_peer modern 2
 ec_truncate_start_operation
 
 assert_eventually 'test -f "$TEMP_DIR/peer-query"'

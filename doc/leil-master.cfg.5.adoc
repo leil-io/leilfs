@@ -252,20 +252,21 @@ available when the query finishes or times out. Once all connected inventories
 finish registering, new requests use known locations without starting or joining
 discovery queries. During inventory recovery, in-place version-changing writes
 and truncates also query unreported replicas before starting their mutation.
-These mutations require successful discovery. An expired query does not
-authorize a version change.
+These mutations require successful discovery unless their known destinations
+already fulfil the full goal. An expired query alone does not authorize a
+version change.
 Replies that contain temporarily busy parts also leave discovery inconclusive:
 required mutations receive a retryable error and can try again once those parts
 are available. Reads still use the locations available when the query resolves.
 +
-Chunkservers older than 5.13 cannot answer these queries. While their inventories
-are incomplete, version-changing writes and truncates, including client-assisted
-EC zeroing, may proceed when the parts being updated fulfil the full goal,
-including labels and separate servers/IP addresses as required. Registering
-chunkservers that support queries must still answer successfully. Extra copies
-reported at an older version follow normal stale-copy cleanup. Mutations below
-the full goal can wait until the legacy inventories finish. A large or stalled
-registration can exhaust client retries.
+Version-changing writes and truncates, including client-assisted EC zeroing,
+may proceed when the known parts being updated fulfil the full goal, including
+labels and separate servers/IP addresses as required. An unrelated inventory or
+disk scan does not delay these mutations. Extra copies reported at an older
+version follow normal stale-copy cleanup. Below the full goal, registering
+chunkservers must provide complete discovery replies. Chunkservers older than
+5.13 cannot answer these queries, so mutations can wait until their inventories
+finish. A large or stalled registration can exhaust client retries.
 +
 Background repair queries registering chunkservers in the same way before it
 copies a missing part. When the answers confirm that the part exists, repair

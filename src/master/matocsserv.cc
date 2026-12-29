@@ -1743,16 +1743,17 @@ uint8_t matocsserv_check_mutation_discovery(const ChunkMutationPlan &plan,
 	// Ending the last inventory cannot confirm an unanswered attempt. Refuse
 	// that request conservatively; a fresh request uses the current inventory.
 	const bool unanswered = discovery.chunkId != 0 && !discovery.complete;
-	if (!matocsserv_has_incomplete_chunk_registration() && !unanswered) {
+	const bool inventoryIncomplete = matocsserv_has_incomplete_chunk_registration();
+	if (!inventoryIncomplete && !unanswered) {
 		return SAUNAFS_STATUS_OK;
 	}
 
-	// A legacy peer cannot confirm its unreported copies. A complete goal on
-	// known destinations makes any such copy extra; queryable peers still must answer.
-	const bool fullGoal = gUnqueryableChunkInventories != 0 && chunk_mutation_has_full_goal(plan);
-	if (gUnqueryableChunkInventories != 0 && !fullGoal) { discovery.complete = false; }
-	const bool inventoryIncomplete =
-	    gIncompleteChunkInventories > (fullGoal ? gUnqueryableChunkInventories : 0);
+	// A full goal on current destinations makes any unreported copy extra,
+	// including one a modern peer has not found during its scan yet.
+	if (inventoryIncomplete && chunk_mutation_has_full_goal(plan)) { return SAUNAFS_STATUS_OK; }
+
+	// A legacy peer cannot confirm the missing parts of an under-goal mutation.
+	if (gUnqueryableChunkInventories != 0) { discovery.complete = false; }
 
 	return discovery.requiresQuery(plan, inventoryIncomplete || unanswered,
 	                               gChunkQueryConnectionGeneration)

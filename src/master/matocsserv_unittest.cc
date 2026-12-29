@@ -833,6 +833,23 @@ protected:
 	const std::string configPath = ::testing::TempDir() + "repair_discovery_test.cfg";
 };
 
+/// A and B have completed inventories and already hold the two required copies.
+class ScanningMutationDiscoveryTest : public RepairDiscoveryTest {
+protected:
+	void SetUp() override {
+		RepairDiscoveryTest::SetUp();
+		secondHolder = peer(true);
+		ASSERT_EQ(chunk_replace_part_locations(
+		              kChunkId, kVersion, 0, 0,
+		              {{matocsserv_get_csdb(holder), {}}, {matocsserv_get_csdb(secondHolder), {}}},
+		              255, {{1, 1}}, true),
+		          SAUNAFS_STATUS_OK);
+	}
+
+	static ChunkMutationPlan mutationPlan() { return chunk_plan_modify(kChunkId, 0, 1, false, 0); }
+	matocsserventry *secondHolder = nullptr;
+};
+
 class LegacyMutationDiscoveryTest : public RepairDiscoveryTest {
 protected:
 	void SetUp() override {
@@ -861,6 +878,91 @@ public:
 
 }  // namespace
 
+TEST_F(ScanningMutationDiscoveryTest, FullGoalDoesNotWaitForAnUnrelatedModernInventory) {
+	peer(false);  // C has connected, but has not finished reporting its inventory.
+	ASSERT_TRUE(matocsserv_has_incomplete_chunk_registration());
+	for (const auto &plan :
+	     {mutationPlan(), chunk_plan_truncate(kChunkId, 0, 1000, 1, false, false)}) {
+		ASSERT_EQ(plan.status, SAUNAFS_STATUS_OK);
+		ASSERT_TRUE(chunk_mutation_has_full_goal(plan));
+		ChunkMutationDiscovery discovery;
+		EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+	}
+}
+
+TEST_F(ScanningMutationDiscoveryTest, FullGoalSurvivesAnUnreadyReplyFromAnUnrelatedPeer) {
+	auto *scanning = peer(false);
+	const auto plan = mutationPlan();
+	ASSERT_EQ(plan.status, SAUNAFS_STATUS_OK);
+	ASSERT_TRUE(chunk_mutation_has_full_goal(plan));
+
+	// Exercise the real reply handler. C's unfinished scan supplies no negative
+	// evidence, but A and B already meet the full goal without any copy from C.
+	ASSERT_TRUE(matocsserv_query_chunk_location(kChunkId, true));
+	matocsserv_flush_chunk_queries();
+	const auto generation = queried(scanning);
+	ASSERT_NE(generation, 0U);
+	answer(scanning, generation, false, false);
+	ASSERT_EQ(knownCopies(), 2U);
+	ASSERT_TRUE(matocsserv_has_incomplete_chunk_registration());
+
+	ChunkMutationDiscovery discovery{kChunkId, kVersion,
+	                                 matocsserv_get_chunk_query_connection_generation(), false};
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+}
+
+TEST_F(ScanningMutationDiscoveryTest, UnderGoalStillNeedsTheUnreportedCopyToBeVerified) {
+	auto *scanning = peer(false);
+	chunk_lost(secondHolder, kChunkId, {});
+	const auto plan = mutationPlan();
+	ASSERT_EQ(plan.status, SAUNAFS_STATUS_OK);
+	ASSERT_FALSE(chunk_mutation_has_full_goal(plan));
+
+	ChunkMutationDiscovery discovery;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	ASSERT_TRUE(matocsserv_query_chunk_location(kChunkId, true));
+	matocsserv_flush_chunk_queries();
+	const auto generation = queried(scanning);
+	ASSERT_NE(generation, 0U);
+	answer(scanning, generation, false, false);
+
+	// C might still find the missing copy later. An empty, unready answer
+	// must not authorize a version increase while only A's copy is known.
+	EXPECT_EQ(knownCopies(), 1U);
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	ChunkPartState part;
+	ASSERT_TRUE(chunk_get_part_state(holder, kChunkId, {}, part));
+	EXPECT_EQ(part.chunkVersion, kVersion);
+	EXPECT_EQ(part.partVersion, kVersion);
+}
+
+TEST_F(ScanningMutationDiscoveryTest, LateExtraCopyStaysStaleAfterTheFullGoalWrite) {
+	auto *scanning = peer(false);
+	const auto plan = mutationPlan();
+	ChunkMutationDiscovery discovery;
+	ASSERT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+	uint8_t operation = 0;
+	ASSERT_TRUE(chunk_apply_mutation_plan(plan, operation));
+	for (auto *server : {holder, secondHolder}) {
+		chunk_got_setversion_status(server, kChunkId, {}, SAUNAFS_STATUS_OK);
+	}
+
+	// C's delayed copy is extra. It must not replace either updated copy or
+	// count toward the goal at the old version when its scan finds it later.
+	chunk_server_has_chunk(scanning, kChunkId, kVersion, {});
+	ChunkPartState extra;
+	ASSERT_TRUE(chunk_get_part_state(scanning, kChunkId, {}, extra));
+	EXPECT_EQ(extra.chunkVersion, kVersion + 1);
+	EXPECT_EQ(extra.partVersion, kVersion);
+	EXPECT_FALSE(extra.valid);
+	for (auto *server : {holder, secondHolder}) {
+		ChunkPartState current;
+		ASSERT_TRUE(chunk_get_part_state(server, kChunkId, {}, current));
+		EXPECT_TRUE(current.valid);
+		EXPECT_EQ(current.partVersion, kVersion + 1);
+	}
+}
+
 TEST_F(LegacyMutationDiscoveryTest, CompleteInventoriesSkipFullGoalEvaluation) {
 	space(legacy);
 	ASSERT_FALSE(matocsserv_has_incomplete_chunk_registration());
@@ -879,7 +981,7 @@ TEST_F(LegacyMutationDiscoveryTest, CompleteInventoriesSkipFullGoalEvaluation) {
 	EXPECT_GT(counter->goalLookups, 0U);
 }
 
-TEST_F(LegacyMutationDiscoveryTest, ModernOnlyRegistrationSkipsFullGoalEvaluation) {
+TEST_F(LegacyMutationDiscoveryTest, ModernRegistrationEvaluatesTheFullGoal) {
 	space(legacy);
 	peer(false);
 	const auto plan = mutationPlan();
@@ -888,8 +990,8 @@ TEST_F(LegacyMutationDiscoveryTest, ModernOnlyRegistrationSkipsFullGoalEvaluatio
 	gFSOperations = std::move(filesystem);
 	chunk_invalidate_goal_cache();
 	ChunkMutationDiscovery discovery;
-	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
-	EXPECT_EQ(counter->goalLookups, 0U);
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+	EXPECT_GT(counter->goalLookups, 0U);
 }
 
 TEST_F(LegacyMutationDiscoveryTest, FullGoalAllowsWritesAndTruncates) {
@@ -915,23 +1017,26 @@ TEST_F(LegacyMutationDiscoveryTest, UnderGoalStillRefusesEvenWithQueryableConfir
 	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, retry), SAUNAFS_STATUS_OK);
 }
 
-TEST_F(LegacyMutationDiscoveryTest, MixedPeersStillRequireQueryableConfirmation) {
+TEST_F(LegacyMutationDiscoveryTest, FullGoalAllowsMixedPeersWithoutQueryConfirmation) {
 	peer(false);
 	const auto plan = mutationPlan();
+	ASSERT_TRUE(chunk_mutation_has_full_goal(plan));
 	ChunkMutationDiscovery discovery;
-	ASSERT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
-	// An unready/busy reply or a timeout leaves this attempt unconfirmed.
-	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
-	discovery.complete = true;
 	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
-	EXPECT_TRUE(matocsserv_has_incomplete_chunk_registration());
+	EXPECT_EQ(discovery.chunkId, 0U);
 
-	// A newly joined peer invalidates that evidence even though the full goal remains.
+	// The full goal supplies independent proof even when an older query attempt
+	// was inconclusive and a new peer has since changed the connection set.
+	discovery = {kChunkId, kVersion, matocsserv_get_chunk_query_connection_generation(), false};
 	peer(false);
-	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+	EXPECT_FALSE(discovery.complete);
+	EXPECT_TRUE(matocsserv_has_incomplete_chunk_registration());
 }
 
 TEST_F(LegacyMutationDiscoveryTest, DisconnectDoesNotTurnAnUnansweredAttemptIntoPermission) {
+	space(legacy);
+	chunk_lost(secondHolder, kChunkId, {});
 	peer(false);
 	const auto plan = mutationPlan();
 	ChunkMutationDiscovery discovery;

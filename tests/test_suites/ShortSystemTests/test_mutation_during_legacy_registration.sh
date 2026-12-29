@@ -232,22 +232,19 @@ start_legacy_peer promoted
 observe_version_change full 0
 assert_part_count "${target_dir}/full" "${parts_per_chunk}"
 
-# A modern peer still has to answer discovery, even when the full goal is known
-# and the unrelated legacy peer remains incomplete throughout both attempts.
+# Neither an unanswered modern inventory nor an unrelated legacy inventory
+# should delay a version change when the full goal is already present.
 modern_prefix="${TEMP_DIR}/modern"
 get_next_port_number modern_service_port
 python3 "${SOURCE_DIR}/tests/tools/registration_incomplete_peer.py" \
 	--host "$(get_ip_addr)" --master-port "${info[matocs]}" \
 	--service-port "${modern_service_port}" --prefix "${modern_prefix}" \
-	--query-release-marker "${modern_prefix}-answer" > "${modern_prefix}.log" 2>&1 &
+	> "${modern_prefix}.log" 2>&1 &
 peer_pids+=("${!}")
 assert_eventually 'test -f "${modern_prefix}-ready"'
 
-observe_version_change mixed 12 mixed_unconfirmed
-assert_success test -f "${modern_prefix}-query"
-touch "${modern_prefix}-answer"
-assert_eventually 'test -f "${modern_prefix}-queries-released"'
-observe_version_change mixed 0 mixed_confirmed
+observe_version_change mixed 0 mixed_full_goal
+assert_failure test -f "${modern_prefix}-query"
 assert_failure test -f "${modern_prefix}-completed"
 
 touch "${modern_prefix}-release"

@@ -46,6 +46,18 @@ ec_truncate_setup() {
 	assert_files_equal "$TEMP_DIR/truncated" "${info[mount0]}/ec21/control"
 }
 
+# Keep parity available but remove one data part, so discovery is required
+# before client-side zeroing instead of being bypassed by a complete EC goal.
+ec_truncate_stop_data_part() {
+	local chunk_id server
+	chunk_id=$(saunafs fileinfo "${target_file}" | awk '/chunk 0:/ { print $3; exit }')
+	assert_success test -n "${chunk_id}"
+	server=$(find_first_chunkserver_with_chunks_matching \
+		"chunk_ec2_1_of_2_1_${chunk_id}.*")
+	saunafs_chunkserver_daemon "${server}" stop
+	assert_eventually_equals 'echo 2' "count_registered_parts '${target_file}'"
+}
+
 ec_truncate_trace_mount() {
 	local mount_id=$1 prefix=$2
 	local proxy_port
