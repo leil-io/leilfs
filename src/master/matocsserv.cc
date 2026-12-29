@@ -1292,6 +1292,51 @@ void matocsserv_sau_register_chunks(matocsserventry *eptr, const std::vector<uin
 	gTimeoutSinceLastChunkRegistration = Timeout(kTimeoutForChunkRegistration);
 }
 
+static MetadataClusterSnapshot readClusterSnapshot() {
+	auto snapshot = gMetadataClusterSnapshotHook();
+	if (!isValidMetadataClusterSnapshot(snapshot.seedId, snapshot.members)) {
+		throw std::runtime_error("invalid cluster discovery snapshot");
+	}
+	return snapshot;
+}
+
+static void sendClusterSnapshot(matocsserventry &peer, const MetadataClusterSnapshot &snapshot) {
+	peer.outputPackets.emplace_back(
+	    matocs::clusterMembers::build(snapshot.seedId, snapshot.members));
+}
+
+void announceNewClusterMembers() {
+	if (!gMetadataClusterSnapshotHook) { return; }
+
+	// The list of the last successful read here. Registration leaves it unchanged: it tells only
+	// one chunkserver, and the others would then miss a new server.
+	static std::vector<MetadataClusterMember> previousMembers;
+
+	try {
+		auto snapshot = readClusterSnapshot();
+		const bool hasNewMember = std::ranges::any_of(snapshot.members, [](const auto &member) {
+			return std::ranges::none_of(previousMembers, [&member](const auto &known) {
+				return known.serverId == member.serverId && known.ip == member.ip &&
+				       known.port == member.port;
+			});
+		});
+
+		// If a server disappears, it may just be slow. A chunkserver closes its connection
+		// to every server the list omits, so send nothing if that is the only change.
+		// Remember the shorter list so the server counts as new when it returns.
+		if (hasNewMember) {
+			for (const auto &peer : matocsservList) {
+				if (!matocsserv_is_killed(peer.get()) && peer->registrationState.identity()) {
+					sendClusterSnapshot(*peer, snapshot);
+				}
+			}
+		}
+		previousMembers = std::move(snapshot.members);
+	} catch (const std::exception &exception) {
+		safs::log_warn("chunkserver discovery refresh failed: {}", exception.what());
+	}
+}
+
 void matocsserv_sau_register_space(matocsserventry *eptr, const std::vector<uint8_t>& data) {
 	cstoma::registerSpace::deserialize(data, eptr->usedspace, eptr->totalspace, eptr->chunkscount,
 			eptr->todelusedspace, eptr->todeltotalspace, eptr->todelchunkscount);
@@ -1308,13 +1353,7 @@ void matocsserv_sau_register_space(matocsserventry *eptr, const std::vector<uint
 		// connection rather than leaving the chunkserver with a partial view.
 		if (registration.chunkserverId && gMetadataClusterSnapshotHook) {
 			try {
-				const auto snapshot = gMetadataClusterSnapshotHook();
-				if (!isValidMetadataClusterSnapshot(snapshot.seedId, snapshot.members)) {
-					throw std::runtime_error("invalid cluster discovery snapshot");
-				}
-				OutputPacket packet;
-				matocs::clusterMembers::serialize(packet.packet, snapshot.seedId, snapshot.members);
-				eptr->outputPackets.push_back(std::move(packet));
+				sendClusterSnapshot(*eptr, readClusterSnapshot());
 			} catch (const std::exception &exception) {
 				safs::log_warn("chunkserver discovery failed: {}", exception.what());
 				eptr->mode = ChunkserverConnectionMode::KILL;

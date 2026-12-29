@@ -28,7 +28,8 @@
 #include "common/metadata_cluster_member.h"
 #include "common/metadataserver_list_entry.h"
 
-/// Optional registration-time discovery. Failures throw; an empty snapshot is still a success.
+/// Optional discovery for chunkservers, read when one registers and by announceNewClusterMembers().
+/// Failures throw; an empty snapshot is still a success.
 /// The public backends leave this unset and never send discovery packets.
 using MetadataClusterSnapshotHook = std::function<MetadataClusterSnapshot()>;
 extern MetadataClusterSnapshotHook gMetadataClusterSnapshotHook;
