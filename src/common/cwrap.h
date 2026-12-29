@@ -99,4 +99,11 @@ std::string getCurrentWorkingDirectory();
  */
 std::string getCurrentWorkingDirectoryNoThrow();
 
+/*! \brief Sync, Close and flush a file.
+ *
+ * \param area - logging name for the type
+ * \param fd - file stream to close.
+ */
+[[nodiscard]] bool flushSyncAndClose(const char *area, cstream_t &fd);
+
 }

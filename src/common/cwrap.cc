@@ -133,4 +133,30 @@ std::string getCurrentWorkingDirectoryNoThrow() {
 	return currentPath;
 }
 
+bool flushSyncAndClose(const char *area, cstream_t &fd) {
+	FILE *const stream = fd.get();
+
+	if (ferror(stream) != 0) {
+		safs_pretty_syslog(LOG_ERR, "%s write failed", area);
+		return false;
+	}
+
+	if (fflush(stream) == EOF) {
+		safs_pretty_errlog(LOG_ERR, "%s fflush failed", area);
+		return false;
+	}
+
+	if (fsync(fileno(stream)) == -1) {
+		safs_pretty_errlog(LOG_ERR, "%s fsync failed", area);
+		return false;
+	}
+
+	if (fclose(fd.release()) == EOF) {
+		safs_pretty_errlog(LOG_ERR, "%s fclose failed", area);
+		return false;
+	}
+
+	return true;
+}
+
 }
