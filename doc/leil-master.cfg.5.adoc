@@ -253,9 +253,14 @@ finish registering, new requests use known locations without starting or joining
 discovery queries. During inventory recovery, in-place version-changing writes
 and truncates also query unreported replicas before starting their mutation.
 These mutations require successful discovery unless their known destinations
-already fulfil the full goal. An expired query alone does not authorize a
-version change.
-Replies that contain temporarily busy parts also leave discovery inconclusive:
+already fulfil the full goal. Ordinary version-changing writes may also use
+known parts after the query deadline when every queried peer replied and only
+unfinished scans prevented confirmation. The write is replanned and must still
+satisfy normal lock, writability and *REDUNDANCY_LEVEL* checks. The wait stays
+within one client request. Missing replies and other query failures do not
+authorize a version change.
+Old-format replies without scan status and replies containing busy parts remain
+inconclusive:
 required mutations receive a retryable error and can try again once those parts
 are available. Reads still use the locations available when the query resolves.
 +
@@ -263,8 +268,10 @@ Version-changing writes and truncates, including client-assisted EC zeroing,
 may proceed when the known parts being updated fulfil the full goal, including
 labels and separate servers/IP addresses as required. An unrelated inventory or
 disk scan does not delay these mutations. Extra copies reported at an older
-version follow normal stale-copy cleanup. Below the full goal, registering
-chunkservers must provide complete discovery replies. Chunkservers older than
+version follow normal stale-copy cleanup. Below the full goal, writes may use
+the bounded scan fallback described above. Truncates still require complete
+discovery replies. A degraded write can leave a late copy stale until repair,
+as when writing while that chunkserver is disconnected. Chunkservers older than
 5.13 cannot answer these queries, so mutations can wait until their inventories
 finish. A large or stalled registration can exhaust client retries.
 +

@@ -69,12 +69,13 @@ private:
 /// Starts the fixed window once on startup or promotion, before serving clients.
 void matocsserv_start_promotion_mutation_guard();
 
-/// Discovery confirmation belongs to one deferred mutation, not every stored chunk.
+/// Discovery state belongs to one deferred mutation, not every stored chunk.
 struct ChunkMutationDiscovery {
 	uint64_t chunkId = 0;               ///< Chunk requiring discovery; 0 for an ordinary lookup.
 	uint32_t version = 0;               ///< Version whose replica set was queried.
 	uint64_t connectionGeneration = 0;  ///< Invalidated by connection joins and departures.
 	bool complete = false;              ///< All queried peers answered after scanning, without busy parts.
+	bool scanWaitExpired = false;       ///< Wait expired with all replies and only unfinished scans.
 
 	/// Resets missing or stale discovery, including admission to client-assisted truncation.
 	/// @param plan The proposed write or truncate, including failed plans.
@@ -87,11 +88,11 @@ struct ChunkMutationDiscovery {
 
 /// Checks discovery during inventory recovery; steady state uses maintained counters.
 /// Identity backends are exempt, and client-assisted truncates are checked before zeroing.
-/// Legacy inventories may be bypassed when known destinations fulfill the full goal;
-/// queryable inventories still require discovery confirmation.
+/// A full goal bypasses discovery. Valid version-changing writes may also use
+/// known parts after a bounded wait when only unfinished scans prevented confirmation.
 /// @param plan The proposed write or truncate, including failed plans.
 /// @param[in,out] discovery Request confirmation, reset if a new query is required.
-/// @return SAUNAFS_STATUS_OK if discovery is unnecessary or confirmed.
+/// @return SAUNAFS_STATUS_OK if the mutation's discovery checks permit it.
 ///         SAUNAFS_ERROR_NOCHUNKSERVERS if it is still required.
 ///         SAUNAFS_ERROR_NOTDONE during the promotion mutation window.
 uint8_t matocsserv_check_mutation_discovery(const ChunkMutationPlan &plan,
@@ -298,9 +299,13 @@ bool matocsserv_inventory_complete(const matocsserventry *eptr);
 /// @param chunkId Chunk whose locations should be discovered.
 /// @param registeringOnly Restrict new attempts to peers with incomplete inventories.
 ///        During registration, existing attempts are joined without changing targets.
+/// @param waitForScan Keep scan-only replies pending until the original deadline
+///        for a version-changing write. Joining an attempt never extends its deadline.
 /// @return True to defer the client reply until matoclserv_chunk_locations_resolved()
-/// runs after all answers or timeout; false if no query can start.
-bool matocsserv_query_chunk_location(uint64_t chunkId, bool registeringOnly = false);
+/// runs after all answers or timeout. False if no additional wait is needed
+/// or no query can start.
+bool matocsserv_query_chunk_location(uint64_t chunkId, bool registeringOnly = false,
+                                     bool waitForScan = false);
 
 /// Reconciles a stale report's conflicting disk flag without changing the known version.
 /// Queries only this connection; parts temporarily locked by workers are retried.

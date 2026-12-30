@@ -190,8 +190,8 @@ struct LockWait {
 	bool operator==(const LockWait &) const = default;
 };
 
-/// A client request waiting for chunk-location discovery. Reads use the available
-/// results on replay; version-changing mutations require a matching confirmation.
+/// A client request waiting for discovery. Reads use available results.
+/// Mutations recheck the current plan and its discovery state on replay.
 struct DeferredChunkLocationWait {
 	uint64_t chunkId = 0;              ///< Chunk whose locations the request needs.
 	PacketHeader header{};             ///< Original request type and payload length.
@@ -4753,7 +4753,10 @@ static bool matoclserv_defer_chunk_location_wait(matoclserventry *eptr, uint64_t
 		    metrics::Counter::Master::CHUNK_LOCATION_WAITER_LIMIT_REJECTED);
 		return false;
 	}
-	if (!matocsserv_query_chunk_location(chunkId, discovery.chunkId != 0)) { return false; }
+	const bool waitForScan = discovery.chunkId != 0 && header.type == SAU_CLTOMA_FUSE_WRITE_CHUNK;
+	if (!matocsserv_query_chunk_location(chunkId, discovery.chunkId != 0, waitForScan)) {
+		return false;
+	}
 
 	auto &waits = eptr->deferredChunkLocationWaits[chunkId];
 	if (waits.empty()) { gDeferredChunkLocationWaiters[chunkId].push_back(eptr); }
@@ -5097,7 +5100,7 @@ void matoclserv_fuse_write_chunk(matoclserventry *eptr, PacketHeader header, con
 	matoclserv_fuse_write_chunk(eptr, header, data, true, {});
 }
 
-void matoclserv_chunk_locations_resolved(uint64_t chunkId, bool complete) {
+void matoclserv_chunk_locations_resolved(uint64_t chunkId, bool complete, bool scanWaitExpired) {
 	auto waiterIter = gDeferredChunkLocationWaiters.find(chunkId);
 	if (waiterIter == gDeferredChunkLocationWaiters.end()) { return; }
 
@@ -5116,18 +5119,20 @@ void matoclserv_chunk_locations_resolved(uint64_t chunkId, bool complete) {
 		matoclserv_update_deferred_chunk_location_waiter_gauge();
 		if (eptr->mode == ClientConnectionMode::KILL) { continue; }
 
-		// Replay once. Reads use known locations; mutation guards also check whether
-		// discovery succeeded, so a timeout cannot authorize a version change.
+		// Replay against current parts and normal mutation checks. A scan-only
+		// deadline permits degraded writes, not successful discovery or truncation.
 		for (auto &wait : matchedWaits) {
 			wait.discovery.complete = complete;
+			wait.discovery.scanWaitExpired = scanWaitExpired;
 			const bool mutation = wait.header.type == SAU_CLTOMA_FUSE_WRITE_CHUNK ||
 			                      wait.header.type == SAU_CLTOMA_FUSE_TRUNCATE ||
 			                      wait.header.type == SAU_CLTOMA_FUSE_TRUNCATE_END;
 			const bool peerSetChanged =
 			    wait.discovery.connectionGeneration !=
 			    matocsserv_get_chunk_query_connection_generation();
-			if (complete && mutation && peerSetChanged) {
+			if ((complete || scanWaitExpired) && mutation && peerSetChanged) {
 				wait.discovery.complete = false;
+				wait.discovery.scanWaitExpired = false;
 				wait.discovery.connectionGeneration =
 				    matocsserv_get_chunk_query_connection_generation();
 				if (matoclserv_defer_chunk_location_wait(eptr, chunkId, wait.header,

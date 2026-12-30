@@ -1,7 +1,8 @@
 timeout_set '3 minutes'
 
 # An unreported copy arrives with old-format, scanning, busy or ready evidence.
-# Once found, it fulfils goal 1. Below goal 2, mutation still needs a ready reply.
+# Once found, it fulfils goal 1. Below goal 2, the master permits a degraded
+# write after the scan wait. Busy or old replies refuse.
 # Hold inventory reports so reads cannot learn the copy through registration.
 
 # @generator
@@ -60,7 +61,9 @@ for mode in legacy scanning busy ready; do
 	assert_eventually_equals 'echo 0' "count_registered_parts '$target'"
 
 	write_allowed=0
-	if [[ "${mode}" == ready || ( "${QUERY_READINESS_GOAL}" == 1 && "${mode}" != busy ) ]]; then
+	if [[ "${mode}" == ready ||
+	      ( "${mode}" == scanning && "${METADATA_BACKEND:-FILE}" != FDB ) ||
+	      ( "${QUERY_READINESS_GOAL}" == 1 && "${mode}" != busy ) ]]; then
 		write_allowed=1
 		assert_success dd if=/dev/zero of="$target" bs=4096 count=1 \
 			conv=notrunc,fsync status=none

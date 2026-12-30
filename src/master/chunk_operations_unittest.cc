@@ -853,6 +853,72 @@ TEST_F(ChunkMutationPlanTest, DiscoveryDoesNotGateSteadyStateOrUnchangedVersions
 	EXPECT_FALSE(discovery.requiresQuery(create, true, 9));
 }
 
+TEST_F(ChunkMutationPlanTest, ScanWaitAllowsOnlyAMatchingVersionChangingWrite) {
+	install({{&servers[0], {}}}, true);
+	const auto plan = chunk_plan_modify(17, 0, 1, false, 0);
+	ASSERT_TRUE(plan.isVersionChangingWrite());
+	ChunkMutationDiscovery discovery;
+	ASSERT_TRUE(discovery.requiresQuery(plan, true, 9));
+	discovery.scanWaitExpired = true;
+	EXPECT_FALSE(discovery.requiresQuery(plan, true, 9));
+	EXPECT_FALSE(discovery.complete);  // An unfinished scan never becomes confirmed absence.
+
+	// An expired wait cannot be reused for another version or peer set.
+	auto changed = plan;
+	++changed.chunkVersion;
+	++changed.targetVersion;
+	EXPECT_TRUE(discovery.requiresQuery(changed, true, 9));
+	EXPECT_FALSE(discovery.scanWaitExpired);
+	discovery.scanWaitExpired = true;
+	EXPECT_TRUE(discovery.requiresQuery(changed, true, 10));
+	EXPECT_FALSE(discovery.scanWaitExpired);
+}
+
+TEST_F(ChunkMutationPlanTest, ScanWaitDoesNotAuthorizeFailedPlansOrTruncation) {
+	install({{&servers[0], {}}}, true);
+	const auto write = chunk_plan_modify(17, 0, 1, false, 0);
+	const auto truncate = chunk_plan_truncate(17, 0, 1000, 1, false, false);
+	for (uint8_t status : {static_cast<uint8_t>(SAUNAFS_ERROR_CHUNKLOST),
+	                       static_cast<uint8_t>(SAUNAFS_ERROR_NOCHUNKSERVERS),
+	                       static_cast<uint8_t>(SAUNAFS_ERROR_NOTPOSSIBLE)}) {
+		auto failed = write;
+		failed.status = status;
+		ChunkMutationDiscovery discovery{17, 3, 9, false, true};
+		EXPECT_TRUE(discovery.requiresQuery(failed, true, 9));
+		EXPECT_FALSE(discovery.scanWaitExpired);
+	}
+	ChunkMutationDiscovery discovery{17, 3, 9, false, true};
+	ASSERT_FALSE(truncate.isVersionChangingWrite());
+	EXPECT_TRUE(discovery.requiresQuery(truncate, true, 9));
+}
+
+TEST_F(ChunkMutationPlanTest, ScanWaitReplansWithoutDowngradingALateCopy) {
+	install({{&servers[0], {}}}, true);
+	ChunkMutationDiscovery discovery{17, 3, 9, false, true};
+	FilesystemOperationContext context;
+	context.setChunkMutationCheck([&](const ChunkMutationPlan &plan) {
+		return discovery.requiresQuery(plan, true, 9) ? SAUNAFS_ERROR_NOCHUNKSERVERS
+		                                              : SAUNAFS_STATUS_OK;
+	});
+	ChunkOperationsInMemory operations;
+	uint32_t lockId = 0;
+	uint64_t target = 0;
+	uint8_t operation = 0;
+	ASSERT_EQ(operations.multiModify(context, 17, &lockId, 1, false, &operation, &target, 0),
+	          SAUNAFS_STATUS_OK);
+	chunk_got_setversion_status(connections[0], 17, {}, SAUNAFS_STATUS_OK);
+	chunk_server_has_chunk(connections[1], 17, 3, {});
+	ChunkPartState current, late;
+	ASSERT_TRUE(chunk_get_part_state(connections[0], 17, {}, current));
+	ASSERT_TRUE(chunk_get_part_state(connections[1], 17, {}, late));
+	EXPECT_EQ(current.chunkVersion, 4U);
+	EXPECT_EQ(current.partVersion, 4U);
+	EXPECT_TRUE(current.valid);
+	EXPECT_EQ(late.chunkVersion, 4U);
+	EXPECT_EQ(late.partVersion, 3U);
+	EXPECT_FALSE(late.valid);
+}
+
 TEST_F(ChunkMutationPlanTest, DiscoveryAlsoBlocksInPlaceTruncation) {
 	install({{&servers[0], {}}});
 	ChunkMutationDiscovery discovery;

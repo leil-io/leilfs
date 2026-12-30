@@ -911,7 +911,7 @@ TEST_F(ScanningMutationDiscoveryTest, FullGoalSurvivesAnUnreadyReplyFromAnUnrela
 	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
 }
 
-TEST_F(ScanningMutationDiscoveryTest, UnderGoalStillNeedsTheUnreportedCopyToBeVerified) {
+TEST_F(ScanningMutationDiscoveryTest, UnderGoalWaitsBeforeUsingOnlyKnownCopies) {
 	auto *scanning = peer(false);
 	chunk_lost(secondHolder, kChunkId, {});
 	const auto plan = mutationPlan();
@@ -926,14 +926,117 @@ TEST_F(ScanningMutationDiscoveryTest, UnderGoalStillNeedsTheUnreportedCopyToBeVe
 	ASSERT_NE(generation, 0U);
 	answer(scanning, generation, false, false);
 
-	// C might still find the missing copy later. An empty, unready answer
-	// must not authorize a version increase while only A's copy is known.
+	// An unready reply alone is not permission to change A's version.
 	EXPECT_EQ(knownCopies(), 1U);
 	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
 	ChunkPartState part;
 	ASSERT_TRUE(chunk_get_part_state(holder, kChunkId, {}, part));
 	EXPECT_EQ(part.chunkVersion, kVersion);
 	EXPECT_EQ(part.partVersion, kVersion);
+
+	// After the scan-only wait expires, the ordinary writable plan can proceed.
+	discovery.scanWaitExpired = true;
+	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_STATUS_OK);
+	EXPECT_FALSE(discovery.complete);
+}
+
+TEST_F(ScanningMutationDiscoveryTest, ScanOnlyWriteQueryWaitsForItsOriginalDeadline) {
+	auto *scanning = peer(false);
+	ASSERT_TRUE(matocsserv_query_chunk_location(kChunkId, true, true));
+	matocsserv_flush_chunk_queries();
+	const auto generation = queried(scanning);
+	ASSERT_NE(generation, 0U);
+	answer(scanning, generation, false, false);
+
+	// Later reads and repair already have all answers and need no extra wait.
+	EXPECT_FALSE(matocsserv_query_chunk_location(kChunkId));
+	EXPECT_FALSE(matocsserv_query_chunk_location(kChunkId, true));
+
+	// Joining after the reply neither ends the wait nor restarts its deadline.
+	ASSERT_TRUE(matocsserv_query_chunk_location(kChunkId, true, true));
+	matocsserv_flush_chunk_queries();
+	EXPECT_EQ(queried(scanning), 0U);
+	std::this_thread::sleep_for(std::chrono::milliseconds(
+	    matocsserv_get_on_demand_chunk_query_timeout_ms() + 10));
+	matocsserv_pending_chunk_queries_check();
+	ASSERT_TRUE(matocsserv_query_chunk_location(kChunkId, true, true));
+	matocsserv_flush_chunk_queries();
+	const auto nextGeneration = queried(scanning);
+	ASSERT_NE(nextGeneration, 0U);
+	EXPECT_NE(nextGeneration, generation);
+	answer(scanning, nextGeneration, false);
+}
+
+TEST_F(ScanningMutationDiscoveryTest, ScanRepliesDoNotHoldReadOrRepairQueries) {
+	auto *scanning = peer(false);
+	for (const bool registeringOnly : {false, true}) {
+		ASSERT_TRUE(matocsserv_query_chunk_location(kChunkId, registeringOnly));
+		matocsserv_flush_chunk_queries();
+		const auto generation = queried(scanning);
+		ASSERT_NE(generation, 0U);
+		if (!registeringOnly) {
+			answer(holder, queried(holder), false);
+			answer(secondHolder, queried(secondHolder), false);
+		}
+		answer(scanning, generation, false, false);
+		ASSERT_TRUE(matocsserv_query_chunk_location(kChunkId, true));
+		matocsserv_flush_chunk_queries();
+		const auto nextGeneration = queried(scanning);
+		ASSERT_NE(nextGeneration, 0U);
+		EXPECT_NE(nextGeneration, generation);
+		answer(scanning, nextGeneration, false);
+	}
+}
+
+TEST_F(ScanningMutationDiscoveryTest, BusyEvidencePreventsScanOnlyWriteWaiting) {
+	auto *first = peer(false);
+	auto *second = peer(false);
+	for (const bool busyFirst : {false, true}) {
+		ASSERT_TRUE(matocsserv_query_chunk_location(kChunkId, true, true));
+		matocsserv_flush_chunk_queries();
+		const auto generation = queried(first);
+		ASSERT_NE(generation, 0U);
+		EXPECT_EQ(queried(second), generation);
+		const auto busyReply = [&] {
+			auto packet = cstoma::queryChunks::build(
+			    generation, std::vector<uint64_t>{kChunkId},
+			    std::vector<ChunkWithVersionAndType>{},
+			    std::vector<ChunkWithType>{{kChunkId, {}}}, uint8_t{0});
+			removeHeaderInPlace(packet);
+			matocsserv_got_querychunks(second, packet);
+		};
+		if (busyFirst) { busyReply(); }
+		answer(first, generation, false, false);
+		if (!busyFirst) { busyReply(); }
+
+		// A mixed busy/scanning result resolves as failure immediately, in either order.
+		ASSERT_TRUE(matocsserv_query_chunk_location(kChunkId, true));
+		matocsserv_flush_chunk_queries();
+		const auto nextGeneration = queried(first);
+		ASSERT_NE(nextGeneration, 0U);
+		EXPECT_NE(nextGeneration, generation);
+		EXPECT_EQ(queried(second), nextGeneration);
+		answer(first, nextGeneration, false);
+		answer(second, nextGeneration, false);
+	}
+}
+
+TEST_F(ScanningMutationDiscoveryTest, LegacyReadinessIsNotAnExplicitScanningReply) {
+	auto *scanning = peer(false);
+	ASSERT_TRUE(matocsserv_query_chunk_location(kChunkId, true, true));
+	matocsserv_flush_chunk_queries();
+	const auto generation = queried(scanning);
+	auto packet = cstoma::queryChunks::build(
+	    generation, std::vector<uint64_t>{kChunkId}, std::vector<ChunkWithVersionAndType>{},
+	    std::vector<ChunkWithType>{});
+	removeHeaderInPlace(packet);
+	matocsserv_got_querychunks(scanning, packet);
+	ASSERT_TRUE(matocsserv_query_chunk_location(kChunkId, true));
+	matocsserv_flush_chunk_queries();
+	const auto nextGeneration = queried(scanning);
+	ASSERT_NE(nextGeneration, 0U);
+	EXPECT_NE(nextGeneration, generation);
+	answer(scanning, nextGeneration, false);
 }
 
 TEST_F(ScanningMutationDiscoveryTest, LateExtraCopyStaysStaleAfterTheFullGoalWrite) {
@@ -1009,9 +1112,10 @@ TEST_F(LegacyMutationDiscoveryTest, UnderGoalStillRefusesEvenWithQueryableConfir
 	const auto plan = mutationPlan();
 	ASSERT_EQ(plan.status, SAUNAFS_STATUS_OK);
 	ChunkMutationDiscovery discovery{kChunkId, kVersion,
-	                                 matocsserv_get_chunk_query_connection_generation(), true};
+	                                 matocsserv_get_chunk_query_connection_generation(), true, true};
 	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, discovery), SAUNAFS_ERROR_NOCHUNKSERVERS);
 	EXPECT_FALSE(discovery.complete);
+	EXPECT_FALSE(discovery.scanWaitExpired);
 	space(legacy);
 	ChunkMutationDiscovery retry;
 	EXPECT_EQ(matocsserv_check_mutation_discovery(plan, retry), SAUNAFS_STATUS_OK);

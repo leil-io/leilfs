@@ -241,6 +241,9 @@ struct ChunkMutationPlan {
 	/// For a grant that keeps the version: whether chunkserver-side locks were on at the plan.
 	bool sideLocksEnabled = false;
 
+	/// Whether this successful plan is an in-place write increasing the chunk version.
+	bool isVersionChangingWrite() const;
+
 	/// A part the operation addresses, by the chunkserver's registry id and address: a plan
 	/// applied after a KV commit outlives the connections it was made on, and a registry id can
 	/// be freed and reused meanwhile, so the address names the server and the id confirms it.

@@ -69,7 +69,10 @@ void matoclserv_publish_committed_changelog(const FilesystemOperationContext &co
 /// @param chunkId The chunk whose query was resolved.
 /// @param complete All queried peers answered after scanning, without busy parts.
 ///        False on timeout or when no query target remained.
-void matoclserv_chunk_locations_resolved(uint64_t chunkId, bool complete);
+/// @param scanWaitExpired Every target replied, only unfinished scans prevented
+///        confirmation, and the original wait expired. Other failures leave this false.
+void matoclserv_chunk_locations_resolved(uint64_t chunkId, bool complete,
+                                         bool scanWaitExpired = false);
 
 /// Initializes the network configuration and register the eventloop callbacks.
 /// @return 0 on success, negative value on error

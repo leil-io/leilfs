@@ -1483,6 +1483,11 @@ static ChunkPart *chunk_planned_live_part(Chunk *chunk, const ChunkMutationPlan:
 	return part == chunk->parts.end() ? nullptr : &*part;
 }
 
+bool ChunkMutationPlan::isVersionChangingWrite() const {
+	return status == SAUNAFS_STATUS_OK && operation == Chunk::SET_VERSION && chunkId != 0 &&
+	       targetChunkId == chunkId && targetVersion > chunkVersion;
+}
+
 bool chunk_mutation_has_full_goal(const ChunkMutationPlan &plan) {
 	const bool clientAssistedTruncate = plan.status == SAUNAFS_ERROR_NOTPOSSIBLE;
 	const bool versionMove = plan.status == SAUNAFS_STATUS_OK &&

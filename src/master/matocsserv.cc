@@ -351,10 +351,14 @@ struct PendingChunkQuery {
 	// Nonce shared by all packets in one query attempt.
 	uint64_t generation = 0;
 	/// Number of queried chunkservers which have not answered yet.
-	/// The waiters are resolved when it reaches zero or the deadline expires.
+	/// Write waiters may retain scan-only results until the original deadline.
 	uint32_t outstandingReplies = 0;
-	// Missing scan readiness, a busy part, or a lost reply makes this inconclusive.
+	// Busy parts, unknown readiness and lost replies prevent degraded-write fallback.
 	bool incomplete = false;
+	/// At least one peer explicitly reported an unfinished scan.
+	bool scanning = false;
+	/// Keeps scan-only write replies until the query deadline.
+	bool waitForScan = false;
 	/// Restricts this attempt to peers whose inventories are incomplete.
 	bool registeringOnly = false;
 };
@@ -383,9 +387,10 @@ static std::vector<uint64_t> gChunkQueryIdsToSend;
 static uint64_t gNextChunkQueryGeneration = 1;
 
 static bool matocsserv_can_answer_chunk_queries(const matocsserventry *eptr);
-static void matocsserv_resolve_chunk_query(uint64_t chunkId, bool complete);
+static void matocsserv_resolve_chunk_query(uint64_t chunkId, bool complete,
+                                           bool scanWaitExpired = false);
 static void matocsserv_retire_chunk_query_target(uint64_t chunkId, PendingChunkQuery &query,
-                                                 bool incomplete);
+                                                 bool incomplete, bool scanning = false);
 static void matocsserv_erase_disk_state_refresh(matocsserventry *server, uint64_t chunkId);
 static void matocsserv_retry_disk_state_refresh(matocsserventry *server, uint64_t chunkId,
                                                 SteadyTimePoint now);
@@ -1108,8 +1113,11 @@ void matocsserv_got_querychunks(matocsserventry *eptr, const std::vector<uint8_t
 		}
 		// A duplicate or unsolicited reply cannot retire another peer's target.
 		if (eptr->pendingLocationQueries.erase(chunkId) == 0) { continue; }
+		const bool partBusy = busyIds.contains(chunkId);
+		const bool scanning =
+		    v == cstoma::queryChunks::kWithDiscoveryStatus && discoveryReady == 0 && !partBusy;
 		matocsserv_retire_chunk_query_target(chunkId, queryIter->second,
-		                                     discoveryReady == 0 || busyIds.contains(chunkId));
+		                                     discoveryReady == 0 || partBusy, scanning);
 	}
 }
 
@@ -1700,7 +1708,10 @@ bool ChunkMutationDiscovery::requiresQuery(const ChunkMutationPlan &plan, bool i
 	    (!missingLocations && !versionMove && !clientAssistedTruncate)) {
 		return false;
 	}
-	if (complete && chunkId == plan.chunkId && version == plan.chunkVersion &&
+	// Scan-only fallback is for a freshly planned ordinary write. Failed plans
+	// and truncates still need confirmation, including client-assisted EC zeroing.
+	const bool scanFallback = scanWaitExpired && plan.isVersionChangingWrite();
+	if ((complete || scanFallback) && chunkId == plan.chunkId && version == plan.chunkVersion &&
 	    connectionGeneration == currentConnectionGeneration) {
 		return false;
 	}
@@ -1753,7 +1764,10 @@ uint8_t matocsserv_check_mutation_discovery(const ChunkMutationPlan &plan,
 	if (inventoryIncomplete && chunk_mutation_has_full_goal(plan)) { return SAUNAFS_STATUS_OK; }
 
 	// A legacy peer cannot confirm the missing parts of an under-goal mutation.
-	if (gUnqueryableChunkInventories != 0) { discovery.complete = false; }
+	if (gUnqueryableChunkInventories != 0) {
+		discovery.complete = false;
+		discovery.scanWaitExpired = false;
+	}
 
 	return discovery.requiresQuery(plan, inventoryIncomplete || unanswered,
 	                               gChunkQueryConnectionGeneration)
@@ -1974,7 +1988,9 @@ std::vector<std::vector<uint64_t>> matocsserv_split_chunk_query_ids(
 /// @param chunkId Chunk whose pending query and waiters are resolved.
 /// @param complete All queried peers answered after scanning, without busy parts;
 ///        false on timeout, a lost reply, or when no target remained.
-static void matocsserv_resolve_chunk_query(uint64_t chunkId, bool complete) {
+/// @param scanWaitExpired Only explicit scan-unready replies prevented confirmation
+///        and every target has replied when the original wait expires.
+static void matocsserv_resolve_chunk_query(uint64_t chunkId, bool complete, bool scanWaitExpired) {
 	// Retire timed-out targets before another attempt can reuse this chunk ID.
 	if (gPendingChunkQueries.at(chunkId).outstandingReplies != 0) {
 		for (auto &peer : matocsservList) { peer->pendingLocationQueries.erase(chunkId); }
@@ -1985,18 +2001,19 @@ static void matocsserv_resolve_chunk_query(uint64_t chunkId, bool complete) {
 		gOnDemandChunkQueryLimitWarningEmitted = false;
 	}
 	matocsserv_update_pending_chunk_query_gauge();
-	matoclserv_chunk_locations_resolved(chunkId, complete);
+	matoclserv_chunk_locations_resolved(chunkId, complete, scanWaitExpired);
 	chunk_repair_discovery_resolved(chunkId, complete);
 }
 
-/// Retires a peer's owed reply and completes discovery when no targets remain.
+/// Retires a reply, retaining scan-only write waits until their deadline.
 /// The caller has removed the peer's pending ID, but its reply is still counted.
 /// A zero count contradicts target tracking; warn and fail the attempt safely.
 /// @param chunkId Chunk whose query owns the target.
 /// @param query Active attempt; may be erased before this function returns.
 /// @param incomplete Whether the target disconnected or returned unready/busy evidence.
+/// @param scanning Explicit unfinished-scan evidence without a busy part.
 static void matocsserv_retire_chunk_query_target(uint64_t chunkId, PendingChunkQuery &query,
-                                                 bool incomplete) {
+                                                 bool incomplete, bool scanning) {
 	if (query.outstandingReplies == 0) {
 		safs::log_warn(
 		    "chunk-location query has an outstanding reply count of zero for chunk {:016X}, "
@@ -2009,9 +2026,13 @@ static void matocsserv_retire_chunk_query_target(uint64_t chunkId, PendingChunkQ
 		return;
 	}
 
-	query.incomplete |= incomplete;
+	query.incomplete |= incomplete && !scanning;
+	query.scanning |= scanning;
 	if (--query.outstandingReplies == 0) {
-		matocsserv_resolve_chunk_query(chunkId, !query.incomplete);
+		// A scan-only write wait consumes no client retry and never extends the
+		// original query deadline. Only write requests ask for this extra wait.
+		if (query.waitForScan && query.scanning && !query.incomplete) { return; }
+		matocsserv_resolve_chunk_query(chunkId, !query.incomplete && !query.scanning);
 	}
 }
 
@@ -2029,14 +2050,21 @@ bool matocsserv_inventory_complete(const matocsserventry *eptr) {
 	return eptr->chunkRegistrationComplete;
 }
 
-bool matocsserv_query_chunk_location(uint64_t chunkId, bool registeringOnly) {
+bool matocsserv_query_chunk_location(uint64_t chunkId, bool registeringOnly, bool waitForScan) {
 	// Backend checks own their query generations and completion accounting.
 	if (gChunkOperations->requestsChunkserverIdentity()) { return false; }
 
 	if (!matocsserv_has_incomplete_chunk_registration()) { return false; }
 
-	if (gPendingChunkQueries.find(chunkId) != gPendingChunkQueries.end()) {
+	if (auto pending = gPendingChunkQueries.find(chunkId); pending != gPendingChunkQueries.end()) {
+		const auto &query = pending->second;
+		// All replies are already available. Only write waiters need the scan
+		// deadline, so later reads and repair can use their normal fallback now.
+		if (!waitForScan && query.waitForScan && query.scanning && query.outstandingReplies == 0) {
+			return false;
+		}
 		// Already being queried; the caller can wait for the same resolution
+		pending->second.waitForScan |= waitForScan;
 		return true;
 	}
 
@@ -2069,6 +2097,7 @@ bool matocsserv_query_chunk_location(uint64_t chunkId, bool registeringOnly) {
 	    chunkId, PendingChunkQuery{
 	                 .deadline = Timeout(std::chrono::milliseconds(gOnDemandChunkQueryTimeout_ms)),
 	                 .outstandingReplies = 0,
+	                 .waitForScan = waitForScan,
 	                 .registeringOnly = registeringOnly});
 	gChunkQueryIdsToSend.push_back(chunkId);
 	matocsserv_update_pending_chunk_query_gauge();
@@ -2138,7 +2167,7 @@ void matocsserv_flush_chunk_queries() {
 	}
 }
 
-/// Resolves unanswered queries whose deadline expired. Runs every 100 ms.
+/// Resolves expired queries and scan-only write waits. Runs every 100 ms.
 void matocsserv_pending_chunk_queries_check() {
 	if (gPendingChunkQueries.empty()) { return; }
 
@@ -2147,10 +2176,17 @@ void matocsserv_pending_chunk_queries_check() {
 		if (query.deadline.expired()) { expiredChunkIds.push_back(chunkId); }
 	}
 
-	for (const auto chunkId : expiredChunkIds) { matocsserv_resolve_chunk_query(chunkId, false); }
-	if (!expiredChunkIds.empty()) {
+	std::size_t unansweredQueries = 0;
+	for (const auto chunkId : expiredChunkIds) {
+		const auto &query = gPendingChunkQueries.at(chunkId);
+		const bool scanWaitExpired = query.waitForScan && query.scanning && !query.incomplete &&
+		                             query.outstandingReplies == 0;
+		if (!scanWaitExpired) { ++unansweredQueries; }
+		matocsserv_resolve_chunk_query(chunkId, false, scanWaitExpired);
+	}
+	if (unansweredQueries != 0) {
 		metrics::Counter::increment(metrics::Counter::Master::CHUNK_LOCATION_QUERY_TIMEOUT,
-		                            expiredChunkIds.size());
+		                            unansweredQueries);
 	}
 }
 
