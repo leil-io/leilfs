@@ -108,14 +108,14 @@ int MetadataBackendFile::emergency_storeall(const std::string &fname) {
 
 	store_fd(fd.get());
 
-	if (ferror(fd.get()) != 0) {
-		return -1;
-	}
+	if (!fs::flushSyncAndClose("metadata", fd)) { return -1; }
+
 	safs_pretty_syslog(
 	    LOG_WARNING,
 	    "metadata were stored to emergency file: %s - please copy this file to "
 	    "your default location as '%s'",
 	    fname.c_str(), kMetadataFilename);
+
 	return 0;
 }
 
@@ -212,36 +212,31 @@ uint8_t MetadataBackendFile::fs_storeall(DumpType dumpType) {
 
 		store_fd(fd.get());
 
-		if (ferror(fd.get()) != 0) {
-			safs_pretty_syslog(LOG_ERR, "can't write metadata");
+		if (!fs::flushSyncAndClose("metadata", fd)) {
 			fd.reset();
 			unlink(kMetadataTmpFilename);
-			// try to save in alternative location - just in case
 			emergency_saves();
+
 			if (child) {
 				exit(1);
 			}
+
 			broadcast_metadata_saved(SAUNAFS_ERROR_IO);
 			return SAUNAFS_ERROR_IO;
-		} else {
-			if (fflush(fd.get()) == EOF) {
-				safs_pretty_errlog(LOG_ERR, "metadata fflush failed");
-			} else if (fsync(fileno(fd.get())) == -1) {
-				safs_pretty_errlog(LOG_ERR, "metadata fsync failed");
-			}
-			fd.reset();
-			if (!child) {
-				// rename backups if no child was created, otherwise this is
-				// handled by pollServe
-				status = commit_metadata_dump() ? SAUNAFS_STATUS_OK
-				                                : SAUNAFS_ERROR_IO;
-			}
 		}
+
+		if (!child) {
+			// rename backups if no child was created, otherwise this is
+			// handled by pollServe
+			status = commit_metadata_dump() ? SAUNAFS_STATUS_OK : SAUNAFS_ERROR_IO;
+		}
+
 		if (child) {
 			printf("OK\n");  // give sfsmetarestore another chance
 			safs::log_info("Child process for metadata dumping finished (pid: {})", getpid());
 			exit(0);
 		}
+
 		broadcast_metadata_saved(status);
 	}
 	sassert(!child);
@@ -1011,7 +1006,7 @@ void MetadataBackendFile::loadall(int ignoreflag) {
 #endif
 }
 
-//Nodes
+// Nodes
 
 void MetadataBackendFile::storenode(FSNode *f, FILE *fd) {
 	if (f == nullptr) {  // last node
