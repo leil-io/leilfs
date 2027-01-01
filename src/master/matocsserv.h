@@ -97,6 +97,10 @@ bool matocsserv_is_killed(matocsserventry* eptr);
 /*! \brief Mark a chunkserver connection for disconnection by the event loop. */
 void matocsserv_request_disconnect(matocsserventry *eptr);
 
+/// Sends the list of metadata servers to the identified chunkservers when it names a server or
+/// address that the previous call did not read. Does nothing without gMetadataClusterSnapshotHook.
+void announceNewClusterMembers();
+
 uint32_t matocsserv_get_version(matocsserventry* eptr);
 void matocsserv_usagedifference(double *minusage, double *maxusage, uint16_t *usablescount,
                                 uint16_t *totalscount);
