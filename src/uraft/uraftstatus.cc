@@ -37,6 +37,9 @@ void uRaftStatus::init() {
 	boost::asio::ip::tcp::endpoint endpoint(boost::asio::ip::tcp::v4(), opt_.status_port);
 
 	acceptor_.open(endpoint.protocol());
+	// Without this, a restart fails with "Address already in use" for about a
+	// minute after a client has read the status
+	acceptor_.set_option(boost::asio::socket_base::reuse_address(true));
 	acceptor_.bind(endpoint);
 	acceptor_.listen(10);
 
