@@ -201,6 +201,11 @@ terminate_fs_processes() {
 	if declare -F leilfs_stop_all_api_servers >/dev/null; then
 		leilfs_stop_all_api_servers
 	fi
+	# Neither does the name of leil-uraft. Stopped before the masters, so that
+	# no node reacts to a master that goes away.
+	if declare -F uraft_stop_all >/dev/null; then
+		uraft_stop_all
+	fi
 	pkill -TERM -u saunafstest "$pattern" || true
 	for i in {1..25}; do
 		if ! pgrep -u saunafstest "$pattern" >/dev/null; then
