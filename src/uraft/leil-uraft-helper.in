@@ -88,11 +88,26 @@ print_missing_config() {
 	exit $SAUNAFS_URAFT_ERROR
 }
 
+# Tells an IPv4 address from a name, which has to be looked up
+is_ipv4_address() {
+	local octet
+	[[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+	for octet in ${1//./ }; do
+		(( 10#${octet} <= 255 )) || return 1
+	done
+}
+
 load_config() {
+	# An elector runs no metadata server, so it works without the master
+	# configuration and the admin password, e.g. to drop the floating IP
+	# when it stops.
+	local elector_mode
+	elector_mode=$(load_and_validate_elector_mode) || true
+
 	if [ -f $SAUNAFS_MASTER_CONFIG ] ; then
 		. <(sed "s:\ *=\ *:=:g" $SAUNAFS_MASTER_CONFIG | grep "ADMIN_PASSWORD")
 		. <(sed "s:\ *=\ *:=:g" $SAUNAFS_MASTER_CONFIG | grep "DATA_PATH")
-	else
+	elif [[ "${elector_mode}" != "1" ]]; then
 		print_missing_config "$SAUNAFS_MASTER_CONFIG" "@SFSMASTER_EXAMPLES_SUBDIR@"
 	fi
 
@@ -105,7 +120,13 @@ load_config() {
 	matocl_host=${LOCAL_MASTER_ADDRESS:=0}
 	matocl_port=${LOCAL_MASTER_MATOCL_PORT:=9421}
 
-	ipaddr=$(getent hosts ${URAFT_FLOATING_IP} | awk '{print $1}')
+	# An address is used as it is: 'getent hosts' only answers for one that
+	# has a hosts entry or a reverse DNS record.
+	if is_ipv4_address "${URAFT_FLOATING_IP}"; then
+		ipaddr=${URAFT_FLOATING_IP}
+	else
+		ipaddr=$(getent hosts ${URAFT_FLOATING_IP} | awk '{print $1}')
+	fi
 	netmask=${URAFT_FLOATING_NETMASK}
 	iface=${URAFT_FLOATING_IFACE}
 
@@ -131,7 +152,7 @@ load_config() {
 		exit $SAUNAFS_URAFT_ERROR
 	fi
 
-	if [[ ! $ADMIN_PASSWORD ]] ; then
+	if [[ ! $ADMIN_PASSWORD && "${elector_mode}" != "1" ]] ; then
 		echo "SaunaFS admin password must be set in order to authenticate to master server."
 		echo "See example @SFSMASTER_EXAMPLES_SUBDIR@/leil-master.cfg file for reference."
 		exit $SAUNAFS_URAFT_ERROR
@@ -152,9 +173,11 @@ saunafs_ha_master() {
 
 load_and_validate_elector_mode() {
 	if [ -f "${SAUNAFS_URAFT_CONFIG}" ]; then
-		# Get only uncommented lines
+		# Get only uncommented lines, without a comment that follows the
+		# value: leil-uraft itself reads "1 # elector" as 1
 		URAFT_ELECTOR_MODE=$(grep '^[[:space:]]*URAFT_ELECTOR_MODE[[:space:]]*=' "${SAUNAFS_URAFT_CONFIG}" | \
 			sed 's/^[[:space:]]*URAFT_ELECTOR_MODE[[:space:]]*=[[:space:]]*//' | \
+			sed 's/#.*$//' | \
 			sed 's/[[:space:]]*$//' | \
 			tail -1)  # Take the last occurrence if multiple exist
 
@@ -273,6 +296,17 @@ saunafs_promote() {
 saunafs_demote() {
 	# drop ip
 	saunafs_drop_ip
+
+	# An elector runs no metadata server: there is nothing to restart, and a
+	# master left over from before the node became an elector has to stop
+	if [[ "$(load_and_validate_elector_mode)" == "1" ]]; then
+		if pgrep -x "leil-master" > /dev/null; then
+			log "Stopping leil-master..."
+			saunafs_ha_master stop
+		fi
+		return
+	fi
+
 	# restart shadow
 	saunafs_master -o initial-personality=shadow restart
 }
