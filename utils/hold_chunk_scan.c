@@ -20,6 +20,7 @@
  * opendir() of a path containing $HOLD_CHUNK_SCAN_PATH waits while the file
  * $HOLD_CHUNK_SCAN_FILE exists. The scan opens each chunk subfolder with opendir(), so it reads
  * no folder meanwhile; registration and the answers to the metadata server keep running.
+ * It creates $HOLD_CHUNK_SCAN_FILE.held before waiting so tests can confirm the hold.
  *
  * readdir() at the end of such a folder waits while the file $HOLD_CHUNK_SCAN_END_FILE exists,
  * and then lists the folder once more, so that the scan meets the files renamed meanwhile. It
@@ -61,6 +62,12 @@ DIR *opendir(const char *name) {
 	if (!real_opendir) { real_opendir = (opendir_t)dlsym(RTLD_NEXT, "opendir"); }
 
 	if (held_path && hold_file && strstr(name, held_path)) {
+		if (access(hold_file, F_OK) == 0) {
+			char held_file[PATH_MAX];
+			snprintf(held_file, sizeof(held_file), "%s.held", hold_file);
+			int fd = open(held_file, O_CREAT | O_WRONLY, 0644);
+			if (fd >= 0) { close(fd); }
+		}
 		while (access(hold_file, F_OK) == 0) { usleep(50000); }
 	}
 
