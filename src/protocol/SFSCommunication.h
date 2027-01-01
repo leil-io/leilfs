@@ -1262,7 +1262,7 @@ enum class UnusedChunkLockRelease : uint8_t {
 // special - reserved (opened) inodes - keep opened files.
 // 0x01F3
 #define CLTOMA_FUSE_RESERVED_INODES (PROTO_BASE+499)
-/// inodes:(N * [inode:32])
+/// inodes:(N * [inode:32]) // ascending; required if longer than 1000000 bytes
 
 // MASTER STATS (stats - unregistered)
 

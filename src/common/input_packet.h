@@ -22,6 +22,8 @@
 
 #include "common/platform.h"
 
+#include <optional>
+
 #include "common/exception.h"
 #include "protocol/packet.h"
 #include "common/massert.h"
@@ -31,6 +33,13 @@ SAUNAFS_CREATE_EXCEPTION_CLASS(InputPacketTooLongException, Exception);
 /// A struct used in servers for reading data from clients.
 struct InputPacket {
 	InputPacket(uint32_t maxPacketSize) : maxPacketSize_(maxPacketSize), bytesRead_(0U) {}
+
+	/// Lets packets of the given type be up to \p maxPacketSize long instead of the general
+	/// limit. Applies to every packet read from now on.
+	void setMaxPacketSizeForType(PacketHeader::Type type, uint32_t maxPacketSize) {
+		largePacketType_ = type;
+		largePacketMaxSize_ = maxPacketSize;
+	}
 
 	/// Prepares object to start reading a new packet.
 	void reset() {
@@ -66,10 +75,12 @@ struct InputPacket {
 		if (bytesRead_ == PacketHeader::kSize) {
 			const auto header = getHeader();
 			const auto messageDataLength = header.length;
-			if (messageDataLength > maxPacketSize_) {
+			const uint32_t maxPacketSize =
+			    largePacketType_ == header.type ? largePacketMaxSize_ : maxPacketSize_;
+			if (messageDataLength > maxPacketSize) {
 				throw InputPacketTooLongException(
 				    "packet " + std::to_string(header.type) + " too long (" +
-				    std::to_string(messageDataLength) + "/" + std::to_string(maxPacketSize_) + ")");
+				    std::to_string(messageDataLength) + "/" + std::to_string(maxPacketSize) + ")");
 			}
 			data_.resize(messageDataLength);
 		}
@@ -107,6 +118,10 @@ struct InputPacket {
 private:
 	/// Maximum accepted length of a message.
 	uint32_t maxPacketSize_;
+
+	/// Packet type allowed to exceed maxPacketSize_, if any, and its own limit.
+	std::optional<PacketHeader::Type> largePacketType_;
+	uint32_t largePacketMaxSize_ = 0;
 
 	/// PacketHeader read from network in its serialized form
 	uint8_t header_[PacketHeader::kSize];

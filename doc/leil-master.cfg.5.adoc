@@ -199,6 +199,14 @@ list of open files) should be sustained in the master server after connection
 with the client was lost. Values between 60 and 604800 (one week) are accepted.
 (default is 86400)
 
+*MAX_OPEN_FILES_PER_SESSION*:: Most files one client session (mount) may hold
+open at once; 0 means no limit. Opening or creating another file then fails
+with ENOMEM ("Cannot allocate memory") until some close. Files held open by
+every process on the mount count together, as do files deleted while open; a
+closed file counts until the client next reports its open files. A warning is
+logged when a session reaches 80% of the limit. Values up to 8388608 are
+accepted. (default is 1000000)
+
 *USE_BDB_FOR_NAME_STORAGE*:: When this option is set to 1 Berkeley DB is used
 for storing file/directory names in file (DATA_PATH/name_storage.db). By
 default all strings are kept in system memory. (default is 0)

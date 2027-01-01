@@ -191,6 +191,15 @@
 ## (Default: 86400)
 # SESSION_SUSTAIN_TIME = 86400
 
+## Most files one client session (mount) may hold open at once; 0 means no
+## limit. Opening or creating another file then fails with ENOMEM ("Cannot
+## allocate memory") until some close. Files held open by every process on the
+## mount count together, as do files deleted while open. A warning is logged
+## when a session reaches 80% of it. Closed files count until the client next
+## reports its open files. Values up to 8388608 are accepted.
+## (Default: 1000000)
+# MAX_OPEN_FILES_PER_SESSION = 1000000
+
 # GLOBALIOLIMITS_FILENAME = @ETC_PATH@/leil-globaliolimits.cfg
 
 ## How often mountpoints will request bandwidth allocations under constant,
